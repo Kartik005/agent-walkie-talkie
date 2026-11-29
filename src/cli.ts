@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runClaudeHook } from "./adapters/hook.js";
 import { startMcpServer } from "./mcp/server.js";
 import path from "node:path";
 import { startDaemon } from "./daemon/server.js";
@@ -32,9 +33,14 @@ async function main() {
     startDaemon({ port, dataDir, publicUrl: flags["public-url"] });
     return;
   }
-  
+
   if (command === "mcp") {
     await startMcpServer();
+    return;
+  }
+
+  if (command === "hook") {
+    await runClaudeHook(port);
     return;
   }
 

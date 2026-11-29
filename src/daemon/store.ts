@@ -178,6 +178,35 @@ export class WalkieStore {
     return sliced.map((x) => x.rec);
   }
 
+  peekPendingSummary() {
+    const files = readdirSync(this.inboxDir).filter((f) => f.endsWith(".json"));
+    const pending: InboxRecord[] = [];
+
+    for (const f of files) {
+      const rec = this.readJson<InboxRecord>(path.join(this.inboxDir, f));
+      if (rec && (rec.status === "UNREAD" || rec.status === "CLAIMED")) {
+        pending.push(rec);
+      }
+    }
+
+    pending.sort((a, b) => a.received_at.localeCompare(b.received_at));
+
+    return {
+      pending_count: pending.length,
+      unread_count: pending.filter((r) => r.status === "UNREAD").length,
+      items: pending.map((r) => ({
+        status: r.status,
+        thread_id: r.envelope.thread_id,
+        topic: r.envelope.topic,
+        from: r.envelope.sender.agent_id,
+        intent: r.envelope.intent,
+        turn: r.envelope.turn,
+        max_turns: r.envelope.max_turns,
+        summary: r.envelope.body.summary,
+      })),
+    };
+  }
+
   markThreadAnswered(threadId: string): number {
     const files = readdirSync(this.inboxDir).filter((f) => f.endsWith(".json"));
     let updated = 0;

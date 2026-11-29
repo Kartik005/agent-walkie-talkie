@@ -199,6 +199,10 @@ export function startDaemon(opts: DaemonOptions): http.Server {
                 });
             }
 
+            // 4a. Read-only inbox summary for hooks (does NOT flip UNREAD -> CLAIMED)
+            if (req.method === "GET" && url.pathname === "/local/inbox/summary") {
+                return sendJson(res, 200, store.peekPendingSummary());
+            }
 
             // 4. Read inbox (UNREAD -> CLAIMED for pending/unread; read-only for all)
             if (req.method === "GET" && url.pathname === "/local/inbox") {

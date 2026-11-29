@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "command": "node D:/projects/agent-walkie/dist/cli.js hook --port 6789",
+        "timeoutSec": 5
+      }
+    ]
+  }
+}
