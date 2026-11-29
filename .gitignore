@@ -1,0 +1,18 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Walkie-talkie local runtime state, inboxes, outboxes & audit logs
+.walkie/
+.walkie-*/
+
+# Secrets & environment files
+.env
+.env.*
+
+# Logs & OS/editor noise
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+notes.md
