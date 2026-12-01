@@ -6,7 +6,7 @@
     "walkie": "./dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/adapters',{recursive:true});fs.copyFileSync('src/adapters/SKILL.md','dist/adapters/SKILL.md');\"",
     "dev": "tsx src/cli.ts"
   },
   "dependencies": {

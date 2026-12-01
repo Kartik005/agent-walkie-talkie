@@ -211,17 +211,54 @@ export async function startMcpServer(): Promise<void> {
     "walkie_live_arm",
     {
       description:
-        "Coordinate a live repro ('3, 2, 1, Fire') using a shared correlation_id so the peer can watch logs before the request fires.",
+        "Coordinate a live repro ('3, 2, 1, Fire'). Use 'arm' to ask peer to watch logs, 'ack' (with log_path) to start local tailing and confirm ready, and 'collect' to fetch scrubbed log lines matching correlation_id.",
       inputSchema: {
-        thread_id: z.string().min(1),
-        topic: z.string().min(1),
-        action: z.enum(["arm", "ack"]).describe("'arm' asks peer to watch logs; 'ack' confirms you are watching"),
-        correlation_id: z.string().min(1).describe("Unique trace tag (e.g. wt-8821) to attach to the live request"),
-        log_path: z.string().optional().describe("Optional log file path being watched"),
-        timeout_sec: z.number().int().min(5).max(300).optional().describe("How long to watch (default 60s)"),
+        action: z
+          .enum(["arm", "ack", "collect"])
+          .describe("'arm' requests peer watch; 'ack' starts local watcher & notifies peer; 'collect' fetches captured lines"),
+        correlation_id: z.string().min(1).describe("Unique trace tag (e.g. wt-8821) attached to the live request"),
+        thread_id: z.string().optional().describe("Required for 'arm' and 'ack'"),
+        topic: z.string().optional().describe("Required for 'arm' and 'ack'"),
+        log_path: z.string().optional().describe("Path to local log file to watch on 'ack'"),
+        timeout_sec: z.number().int().min(5).max(300).optional().describe("Watcher timeout in seconds (default 60)"),
+        stop: z.boolean().optional().describe("On 'collect', stop the watcher after reading (default true)"),
       },
     },
     async (args) => {
+      if (args.action === "collect") {
+        const qs = new URLSearchParams({
+          correlation_id: args.correlation_id,
+          stop: String(args.stop ?? true),
+        });
+        const res = await daemonRequest(`/local/live/capture?${qs.toString()}`);
+        return formatResult(res);
+      }
+
+      if (!args.thread_id || !args.topic) {
+        return formatResult({
+          ok: false,
+          data: { error: "thread_id and topic are required for action='arm' and action='ack'" },
+        });
+      }
+
+      let watchInfo: unknown = null;
+      if (args.action === "ack" && args.log_path) {
+        const resolvedLog = path.isAbsolute(args.log_path)
+          ? args.log_path
+          : path.resolve(REPO_PATH, args.log_path);
+
+        const watchRes = await daemonRequest("/local/live/watch", {
+          method: "POST",
+          body: JSON.stringify({
+            correlation_id: args.correlation_id,
+            log_path: resolvedLog,
+            timeout_sec: args.timeout_sec ?? 60,
+          }),
+        });
+        if (!watchRes.ok) return formatResult(watchRes);
+        watchInfo = watchRes.data;
+      }
+
       const isArm = args.action === "arm";
       const res = await daemonRequest("/local/send", {
         method: "POST",
@@ -246,12 +283,16 @@ export async function startMcpServer(): Promise<void> {
             }),
             claims: [],
             ask: isArm
-              ? `Start watching logs for "${args.correlation_id}" and reply with walkie_live_arm(action="ack").`
+              ? `Call walkie_live_arm(action="ack", correlation_id="${args.correlation_id}", log_path="<your-log-file>") when ready.`
               : `Fire the request tagged with "${args.correlation_id}" now.`,
           },
         }),
       });
-      return formatResult(res);
+
+      return formatResult({
+        ok: res.ok,
+        data: watchInfo ? { message: res.data, watch: watchInfo } : res.data,
+      });
     }
   );
 

@@ -1,3 +1,4 @@
+import { LiveLogWatcher } from "./live.js";
 import { checkFreshness, updateMemory } from "./memory.js";
 import http from "node:http";
 import { randomUUID } from "node:crypto";
@@ -62,6 +63,7 @@ export interface DaemonOptions {
 }
 
 export function startDaemon(opts: DaemonOptions): http.Server {
+    const liveWatcher = new LiveLogWatcher();
     const store = new WalkieStore(opts.dataDir);
     store.startOutboxWorker();
     const callbackUrl = (opts.publicUrl ?? `http://127.0.0.1:${opts.port}`).replace(/\/+$/, "");
@@ -260,6 +262,39 @@ export function startDaemon(opts: DaemonOptions): http.Server {
                 return sendJson(res, 200, { saved: true, ...result });
             }
 
+            // 9. Start live log watcher for a correlation_id ("3, 2, 1, Fire")
+            if (req.method === "POST" && url.pathname === "/local/live/watch") {
+                const raw = (await readJsonBody(req)) as {
+                    correlation_id?: string;
+                    log_path?: string;
+                    timeout_sec?: number;
+                };
+                if (!raw.correlation_id?.trim() || !raw.log_path?.trim()) {
+                    return sendJson(res, 400, { error: "correlation_id and log_path are required" });
+                }
+                const snapshot = liveWatcher.startWatch({
+                    correlationId: raw.correlation_id.trim(),
+                    logPath: raw.log_path.trim(),
+                    timeoutSec: raw.timeout_sec,
+                });
+                console.log(`[LIVE] Watching ${snapshot.log_path} for "${snapshot.correlation_id}"`);
+                return sendJson(res, 200, snapshot);
+            }
+
+            // 10. Collect scrubbed log lines captured for a correlation_id
+            if (req.method === "GET" && url.pathname === "/local/live/capture") {
+                const correlationId = url.searchParams.get("correlation_id");
+                if (!correlationId) {
+                    return sendJson(res, 400, { error: "correlation_id query param is required" });
+                }
+                const stop = url.searchParams.get("stop") === "true";
+                const snapshot = liveWatcher.capture(correlationId, stop);
+                if (!snapshot) {
+                    return sendJson(res, 404, { error: `No live watch found for correlation_id=${correlationId}` });
+                }
+                return sendJson(res, 200, snapshot);
+            }
+
             return sendJson(res, 404, { error: "Not found" });
         } catch (err) {
             const msg = err instanceof Error ? err.message : "Internal server error";
@@ -267,7 +302,10 @@ export function startDaemon(opts: DaemonOptions): http.Server {
         }
     });
 
-    server.on("close", () => store.stopOutboxWorker());
+    server.on("close", () => {
+        store.stopOutboxWorker();
+        liveWatcher.stopAll();
+    });
     server.listen(opts.port, () => {
         console.log(`Walkie daemon listening on http://127.0.0.1:${opts.port} (data: ${opts.dataDir})`);
     });

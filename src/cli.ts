@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runInit } from "./adapters/init.js";
 import { runClaudeHook } from "./adapters/hook.js";
 import { startMcpServer } from "./mcp/server.js";
 import path from "node:path";
@@ -41,6 +42,23 @@ async function main() {
 
   if (command === "hook") {
     await runClaudeHook(port);
+    return;
+  }
+
+  if (command === "init") {
+    const agentArg = flags.agent ?? "all";
+    if (agentArg !== "copilot" && agentArg !== "claude" && agentArg !== "all") {
+      console.error("--agent must be 'copilot', 'claude', or 'all'");
+      process.exit(1);
+    }
+    const targetDir = path.resolve(flags.dir ?? process.cwd());
+    runInit({
+      targetDir,
+      agent: agentArg,
+      port,
+      developer: flags.dev ?? "dev",
+      service: flags.service ?? path.basename(targetDir),
+    });
     return;
   }
 
@@ -100,7 +118,10 @@ async function main() {
   }
 
   console.log(`Usage:
+  walkie init   [--dir <path>] [--agent copilot|claude|all] [--port 6789] [--dev <name>] [--service <svc>]
   walkie daemon [--port 6789] [--data-dir .walkie] [--public-url https://...]
+  walkie mcp
+  walkie hook   [--port 6789]
   walkie send   [--port 6789] --to <url> --topic <t> --intent <I> --summary <s> [--details <d>] [--thread <id>]
   walkie inbox  [--port 6789] [--status pending|unread|all] [--thread <id>]
   walkie outbox [--port 6789]
