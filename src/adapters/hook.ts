@@ -62,15 +62,18 @@ export async function runClaudeHook(port: number): Promise<void> {
 
   if (!summary || summary.pending_count === 0) return;
 
-  const lines = summary.items.map(
-    (item) =>
-      `- [${item.status}] ${item.thread_id} (${item.topic}) Turn ${item.turn}/${item.max_turns} [${item.intent}] from ${item.from}: "${item.summary}"`
-  );
+  const hasResolved = summary.items.some((item) => item.intent === "CONFIRM_RESOLVE");
+  const lines = summary.items.map((item) => {
+    const tag = item.intent === "CONFIRM_RESOLVE" ? "RESOLVED" : item.status;
+    return `- [${tag}] ${item.thread_id} (${item.topic}) Turn ${item.turn}/${item.max_turns} [${item.intent}] from ${item.from}: "${item.summary}"`;
+  });
 
   const userAlert =
     `Walkie-Talkie: ${summary.pending_count} pending peer message(s) (${summary.unread_count} unread):\n` +
     `${lines.join("\n")}\n` +
-    `Ask whether to handle this here or in a separate git worktree, or run walkie_inbox.`;
+    (hasResolved
+      ? `A peer confirmed resolution. Call walkie_inbox to read the confirmation and present the Resolution Summary.`
+      : `Ask whether to handle this here or in a separate git worktree, or run walkie_inbox.`);
 
   const output: Record<string, unknown> = {
     systemMessage: userAlert,
@@ -81,7 +84,9 @@ export async function runClaudeHook(port: number): Promise<void> {
       hookEventName: eventName,
       additionalContext:
         `[WALKIE-TALKIE INBOX ALERT]\n${lines.join("\n")}\n` +
-        `Before touching unrelated code, briefly notify the developer of the incoming thread and ask if they want to handle it in this session or open a fresh git worktree. Then call walkie_inbox when ready.`,
+        (hasResolved
+          ? `A thread has been closed with CONFIRM_RESOLVE. Call walkie_inbox for that thread and present a concise Resolution Summary (Root Cause, Changes Made, Verification, Human Follow-Ups) to the developer.`
+          : `Before touching unrelated code, briefly notify the developer of the incoming thread and ask if they want to handle it in this session or open a fresh git worktree. Then call walkie_inbox when ready.`),
     };
   }
 

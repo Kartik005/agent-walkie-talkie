@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -12,6 +13,8 @@ import { appendAuditLog } from "./audit.js";
 export type InboxStatus = "UNREAD" | "CLAIMED" | "ANSWERED";
 export type OutboxStatus = "PENDING" | "SENT" | "FAILED";
 export type ThreadStatus = "OPEN" | "PROPOSED_RESOLVE" | "RESOLVED" | "NEEDS_HUMAN";
+
+const CLAIM_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 export interface InboxRecord {
   status: InboxStatus;
@@ -44,6 +47,15 @@ export interface ThreadRecord {
   updated_at: string;
 }
 
+export interface ThreadHistoryEntry {
+  direction: "IN" | "OUT";
+  turn: number;
+  intent: Envelope["intent"];
+  timestamp: string;
+  from: string;
+  summary: string;
+}
+
 function safeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
@@ -54,8 +66,13 @@ export class WalkieStore {
   private readonly threadsDir: string;
   private readonly inFlight = new Set<string>();
   private retryTimer: NodeJS.Timeout | null = null;
+  private tokenResolver?: (targetUrl: string) => string | undefined;
 
-  constructor(public readonly dataDir: string) {
+  constructor(
+    public readonly dataDir: string,
+    opts?: { tokenResolver?: (targetUrl: string) => string | undefined },
+  ) {
+    this.tokenResolver = opts?.tokenResolver;
     this.inboxDir = path.join(dataDir, "inbox");
     this.outboxDir = path.join(dataDir, "outbox");
     this.threadsDir = path.join(dataDir, "threads");
@@ -64,13 +81,23 @@ export class WalkieStore {
     mkdirSync(this.threadsDir, { recursive: true });
   }
 
+  setTokenResolver(resolver: (targetUrl: string) => string | undefined): void {
+    this.tokenResolver = resolver;
+  }
+
   private readJson<T>(filePath: string): T | null {
     if (!existsSync(filePath)) return null;
-    return JSON.parse(readFileSync(filePath, "utf8")) as T;
+    try {
+      return JSON.parse(readFileSync(filePath, "utf8")) as T;
+    } catch {
+      return null;
+    }
   }
 
   private writeJson(filePath: string, data: unknown): void {
-    writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+    const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf8");
+    renameSync(tmpPath, filePath);
   }
 
   // --- Threads ---
@@ -82,6 +109,61 @@ export class WalkieStore {
   saveThread(thread: ThreadRecord): void {
     thread.updated_at = new Date().toISOString();
     this.writeJson(path.join(this.threadsDir, `${safeId(thread.thread_id)}.json`), thread);
+  }
+
+  listThreads(): Array<ThreadRecord & { unread_count: number }> {
+    this.expireStaleClaims();
+    const unreadByThread = new Map<string, number>();
+
+    for (const f of readdirSync(this.inboxDir).filter((n) => n.endsWith(".json"))) {
+      const rec = this.readJson<InboxRecord>(path.join(this.inboxDir, f));
+      if (rec && (rec.status === "UNREAD" || rec.status === "CLAIMED")) {
+        const tid = rec.envelope.thread_id;
+        unreadByThread.set(tid, (unreadByThread.get(tid) ?? 0) + 1);
+      }
+    }
+
+    return readdirSync(this.threadsDir)
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => this.readJson<ThreadRecord>(path.join(this.threadsDir, f)))
+      .filter((t): t is ThreadRecord => t !== null)
+      .map((t) => ({ ...t, unread_count: unreadByThread.get(t.thread_id) ?? 0 }))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  }
+
+  getThreadHistory(threadId: string, limit = 10): ThreadHistoryEntry[] {
+    const entries: ThreadHistoryEntry[] = [];
+
+    for (const f of readdirSync(this.inboxDir).filter((n) => n.endsWith(".json"))) {
+      const rec = this.readJson<InboxRecord>(path.join(this.inboxDir, f));
+      if (rec && rec.envelope.thread_id === threadId) {
+        entries.push({
+          direction: "IN",
+          turn: rec.envelope.turn,
+          intent: rec.envelope.intent,
+          timestamp: rec.envelope.timestamp,
+          from: rec.envelope.sender.agent_id,
+          summary: rec.envelope.body.summary,
+        });
+      }
+    }
+
+    for (const f of readdirSync(this.outboxDir).filter((n) => n.endsWith(".json"))) {
+      const rec = this.readJson<OutboxRecord>(path.join(this.outboxDir, f));
+      if (rec && rec.envelope.thread_id === threadId) {
+        entries.push({
+          direction: "OUT",
+          turn: rec.envelope.turn,
+          intent: rec.envelope.intent,
+          timestamp: rec.envelope.timestamp,
+          from: rec.envelope.sender.agent_id,
+          summary: rec.envelope.body.summary,
+        });
+      }
+    }
+
+    entries.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    return entries.slice(-limit);
   }
 
   private applyIntentToThread(thread: ThreadRecord, envelope: Envelope): void {
@@ -102,7 +184,28 @@ export class WalkieStore {
     }
   }
 
-  // --- Inbox (Crash-Safe + Idempotent) ---
+  // --- Inbox (Crash-Safe + Idempotent + Lease Expiry) ---
+
+  expireStaleClaims(): number {
+    const files = readdirSync(this.inboxDir).filter((f) => f.endsWith(".json"));
+    const nowMs = Date.now();
+    let reverted = 0;
+
+    for (const f of files) {
+      const fullPath = path.join(this.inboxDir, f);
+      const rec = this.readJson<InboxRecord>(fullPath);
+      if (!rec || rec.status !== "CLAIMED" || !rec.claimed_at) continue;
+
+      const claimedMs = Date.parse(rec.claimed_at);
+      if (!Number.isNaN(claimedMs) && nowMs - claimedMs >= CLAIM_TTL_MS) {
+        rec.status = "UNREAD";
+        rec.claimed_at = undefined;
+        this.writeJson(fullPath, rec);
+        reverted += 1;
+      }
+    }
+    return reverted;
+  }
 
   receiveIncoming(envelope: Envelope): { duplicate: boolean; record: InboxRecord } {
     const file = path.join(this.inboxDir, `${safeId(envelope.message_id)}.json`);
@@ -142,6 +245,7 @@ export class WalkieStore {
     threadId?: string;
     limit?: number;
   } = {}): InboxRecord[] {
+    this.expireStaleClaims();
     const mode = opts.status ?? "pending";
     const files = readdirSync(this.inboxDir).filter((f) => f.endsWith(".json"));
     const records: { file: string; rec: InboxRecord }[] = [];
@@ -179,6 +283,7 @@ export class WalkieStore {
   }
 
   peekPendingSummary() {
+    this.expireStaleClaims();
     const files = readdirSync(this.inboxDir).filter((f) => f.endsWith(".json"));
     const pending: InboxRecord[] = [];
 
@@ -310,14 +415,31 @@ export class WalkieStore {
 
     this.inFlight.add(filePath);
     try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "ngrok-skip-browser-warning": "true",
+      };
+      const token = this.tokenResolver?.(rec.target_url);
+      if (token) {
+        headers["x-walkie-token"] = token;
+      }
+
       const res = await fetch(`${rec.target_url}/message`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(rec.envelope),
         signal: AbortSignal.timeout(5000),
       });
 
       if (res.ok) {
+        const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+        if (!contentType.includes("application/json")) {
+          const preview = (await res.text().catch(() => "")).slice(0, 120);
+          throw new Error(
+            `Expected application/json from ${rec.target_url}, got "${contentType || "none"}" (${preview})`,
+          );
+        }
+
         rec.status = "SENT";
         rec.sent_at = new Date().toISOString();
         rec.last_error = undefined;

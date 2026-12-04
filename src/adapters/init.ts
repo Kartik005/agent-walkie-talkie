@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_MAX_TURNS } from "../protocol/schema.js";
 
 export interface InitOptions {
   targetDir: string;
@@ -55,9 +56,10 @@ export function runInit(opts: InitOptions): void {
   const { targetDir, agent, port, developer, service } = opts;
   const { distCli, skillSrc } = resolvePackagePaths();
   const cliPosix = toPosixPath(distCli);
+  const targetPosix = toPosixPath(targetDir);
   const log: string[] = [];
 
-  // 1. .walkie/config.json
+  // 1. .walkie/config.json (no static peers map — peer bindings stay runtime-only)
   const walkieDir = path.join(targetDir, ".walkie");
   mkdirSync(walkieDir, { recursive: true });
   const configPath = path.join(walkieDir, "config.json");
@@ -70,14 +72,13 @@ export function runInit(opts: InitOptions): void {
           developer,
           service,
           memory_mode: "lazy",
-          max_turns: 8,
+          max_turns: DEFAULT_MAX_TURNS,
           default_dials: { disclosure: 4, trust: 4, autonomy: 4, instrumentation: 3 },
-          peers: {},
         },
         null,
-        2
+        2,
       ) + "\n",
-      "utf8"
+      "utf8",
     );
     log.push("created .walkie/config.json");
   } else {
@@ -86,6 +87,9 @@ export function runInit(opts: InitOptions): void {
 
   // 2. .gitignore protection
   log.push(ensureGitignore(targetDir));
+
+  // Hooks omit --port so `walkie hook` dynamically resolves the active daemon for this repo
+  const hookCmd = `node "${cliPosix}" hook --repo-root "${targetPosix}"`;
 
   // 3. Copilot workspace setup (.github/hooks/walkie.json + skill)
   if (agent === "copilot" || agent === "all") {
@@ -100,16 +104,16 @@ export function runInit(opts: InitOptions): void {
             sessionStart: [
               {
                 type: "command",
-                command: `node ${cliPosix} hook --port ${port}`,
+                command: hookCmd,
                 timeoutSec: 5,
               },
             ],
           },
         },
         null,
-        2
+        2,
       ) + "\n",
-      "utf8"
+      "utf8",
     );
     log.push("wrote .github/hooks/walkie.json");
 
@@ -126,7 +130,6 @@ export function runInit(opts: InitOptions): void {
     const claudeDir = path.join(targetDir, ".claude");
     mkdirSync(claudeDir, { recursive: true });
     const settingsPath = path.join(claudeDir, "settings.json");
-    const hookCmd = `node ${cliPosix} hook --port ${port}`;
     const hookEntry = [{ hooks: [{ type: "command", command: hookCmd, timeout: 5 }] }];
 
     if (!existsSync(settingsPath)) {
@@ -141,9 +144,9 @@ export function runInit(opts: InitOptions): void {
             },
           },
           null,
-          2
+          2,
         ) + "\n",
-        "utf8"
+        "utf8",
       );
       log.push("wrote .claude/settings.json");
     } else {
@@ -158,7 +161,7 @@ export function runInit(opts: InitOptions): void {
     }
   }
 
-  // 5. Workspace .mcp.json (create only if absent so we never clobber existing servers)
+  // 5. Workspace .mcp.json (create only if absent; auto-spawns & auto-discovers daemon per repo)
   const mcpPath = path.join(targetDir, ".mcp.json");
   const mcpConfig = {
     mcpServers: {
@@ -167,7 +170,7 @@ export function runInit(opts: InitOptions): void {
         command: "node",
         args: [cliPosix, "mcp"],
         env: {
-          WALKIE_DAEMON_URL: `http://127.0.0.1:${port}`,
+          WALKIE_REPO_PATH: targetDir,
           WALKIE_DEV: developer,
           WALKIE_SERVICE: service,
         },
@@ -185,9 +188,10 @@ export function runInit(opts: InitOptions): void {
   console.log(`\nInitialized agent-walkie in ${targetDir}:\n`);
   for (const line of log) console.log(`  - ${line}`);
   console.log(`\nNext steps:
-  1. Start your local daemon:
-     node ${cliPosix} daemon --port ${port}
-  2. Remote colleague? Expose ONLY the daemon port via ngrok or Cloudflare Tunnel:
-     ngrok http ${port}
-     (Then restart daemon with --public-url https://<your-ngrok-url>)`);
+1. Localhost (2 repos / git worktrees):
+     No terminal command needed — open both repos in your editor and run /walkie.
+2. Remote colleague (Google Meet):
+     Host runs:   node "${cliPosix}" host
+     Joiner runs: <paste the single \`walkie join ...\` line from Host>
+     Both run:    /walkie in Claude Code or Copilot Chat.`);
 }

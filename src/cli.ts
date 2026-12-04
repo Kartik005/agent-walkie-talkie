@@ -1,11 +1,30 @@
 #!/usr/bin/env node
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { runInit } from "./adapters/init.js";
 import { runClaudeHook } from "./adapters/hook.js";
 import { startMcpServer } from "./mcp/server.js";
-import path from "node:path";
-import { startDaemon } from "./daemon/server.js";
+import { findFreePort, findLiveDaemonForRepo, unregisterLocalPeer } from "./daemon/registry.js";
+import { isLoopbackUrl, startDaemon, type DaemonHandle } from "./daemon/server.js";
+import { startAutoTunnel, type TunnelHandle } from "./daemon/tunnel.js";
+import { DEFAULT_MAX_TURNS } from "./protocol/schema.js";
 
-function parseFlags(argv: string[]): Record<string, string> {
+function readPackageVersion(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.resolve(here, "..", "package.json");
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    return pkg.version ?? "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+}
+
+function parseArgs(argv: string[]): { positional: string[]; flags: Record<string, string> } {
+  const positional: string[] = [];
   const flags: Record<string, string> = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -18,20 +37,301 @@ function parseFlags(argv: string[]): Record<string, string> {
       } else {
         flags[key] = "true";
       }
+    } else {
+      positional.push(arg);
     }
   }
-  return flags;
+  return { positional, flags };
+}
+
+function waitUntilListening(server: http.Server): Promise<void> {
+  if (server.listening) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    server.once("listening", () => resolve());
+    server.once("error", (err) => reject(err));
+  });
+}
+
+async function stopExistingRepoDaemon(repoRoot: string): Promise<void> {
+  const existing = await findLiveDaemonForRepo(repoRoot);
+  if (!existing) return;
+  try {
+    await fetch(`http://127.0.0.1:${existing.entry.port}/_shutdown`, {
+      method: "POST",
+      signal: AbortSignal.timeout(1000),
+    });
+    await new Promise((r) => setTimeout(r, 250));
+  } catch {
+    // Already exited
+  }
+  unregisterLocalPeer(existing.entry.port);
+}
+
+function attachGracefulShutdown(daemon: DaemonHandle, getTunnel: () => TunnelHandle | null): void {
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    console.log("\nShutting down walkie daemon and tunnel...");
+    getTunnel()?.stop();
+    unregisterLocalPeer(daemon.port);
+    void daemon.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function performHandshake(opts: {
+  peerUrl: string;
+  peerToken?: string;
+  ownPublicUrl: string;
+  localToken: string;
+  service: string;
+}): Promise<string> {
+  const maxAttempts = 6;
+  let lastError = "Unknown handshake error";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "ngrok-skip-browser-warning": "true",
+      };
+      if (opts.peerToken) {
+        headers["x-walkie-token"] = opts.peerToken;
+      }
+
+      const res = await fetch(`${opts.peerUrl}/handshake`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          public_url: opts.ownPublicUrl,
+          token: opts.localToken,
+          peer_name: opts.service,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (res.status >= 400 && res.status < 500) {
+        const body = await res.text().catch(() => "");
+        throw Object.assign(
+          new Error(`Handshake rejected (HTTP ${res.status}): ${body.slice(0, 200)}`),
+          { fatal: true },
+        );
+      }
+
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (res.ok && contentType.includes("application/json")) {
+        const data = (await res.json()) as { ok?: boolean; peer_name?: string };
+        if (data.ok && data.peer_name) {
+          return data.peer_name;
+        }
+      }
+
+      lastError = `HTTP ${res.status} (${contentType || "no content-type"})`;
+    } catch (err) {
+      if ((err as { fatal?: boolean })?.fatal) throw err;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+
+  throw new Error(`Handshake with ${opts.peerUrl} failed after ${maxAttempts} attempts: ${lastError}`);
 }
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
-  const flags = parseFlags(rest);
-  const port = Number(flags.port ?? 6789);
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { positional, flags } = parseArgs(rest);
+  const repoRoot = path.resolve(flags["repo-root"] ?? process.cwd());
+  const service = flags.service ?? path.basename(repoRoot);
+  const version = readPackageVersion();
+
+  // Resolve local port for CLI utility commands if not explicitly passed
+  const resolveLocalPort = async (): Promise<number> => {
+    if (flags.port) return Number(flags.port);
+    const live = await findLiveDaemonForRepo(repoRoot);
+    return live?.entry.port ?? 6789;
+  };
+
+  if (command === "host") {
+    const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
+    await stopExistingRepoDaemon(repoRoot);
+    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
+    const token = flags.token?.trim() || `wlk_${randomBytes(6).toString("hex")}`;
+    let tunnel: TunnelHandle | null = null;
+
+    const daemon = startDaemon({
+      port,
+      dataDir,
+      publicUrl: flags["public-url"],
+      token,
+      repoRoot,
+      service,
+      version,
+    });
+    attachGracefulShutdown(daemon, () => tunnel);
+    await waitUntilListening(daemon.server);
+
+    let publicUrl = flags["public-url"]?.trim().replace(/\/+$/, "");
+    if (!publicUrl) {
+      console.log("Starting quick tunnel (cloudflared -> ngrok)...");
+      try {
+        tunnel = await startAutoTunnel(port);
+        publicUrl = tunnel.url;
+        daemon.setPublicUrl(publicUrl);
+      } catch (err) {
+        await daemon.close();
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+
+    console.log(`\nShare this single command with your peer (paste in their terminal):`);
+    console.log(`  walkie join ${publicUrl} --token ${token}\n`);
+    console.log("Waiting for peer to join... (Press Ctrl+C to stop)");
+    return;
+  }
+
+  if (command === "join") {
+    const rawPeerUrl = positional[0] ?? flags.url;
+    const peerToken = flags.token?.trim();
+    if (!rawPeerUrl) {
+      console.error("Usage: walkie join <peer_url> --token <token> [--public-url <url>] [--port <p>]");
+      process.exit(1);
+    }
+
+    const peerUrl = rawPeerUrl.trim().replace(/\/+$/, "");
+    if (!isLoopbackUrl(peerUrl) && !peerToken) {
+      console.error("Missing --token <token> for remote peer.");
+      process.exit(1);
+    }
+
+    const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
+    await stopExistingRepoDaemon(repoRoot);
+    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
+    const localToken = `wlk_${randomBytes(6).toString("hex")}`;
+    let tunnel: TunnelHandle | null = null;
+
+    const daemon = startDaemon({
+      port,
+      dataDir,
+      publicUrl: flags["public-url"],
+      token: localToken,
+      repoRoot,
+      service,
+      version,
+    });
+    attachGracefulShutdown(daemon, () => tunnel);
+    await waitUntilListening(daemon.server);
+
+    let ownPublicUrl = flags["public-url"]?.trim().replace(/\/+$/, "");
+    if (!ownPublicUrl) {
+      if (isLoopbackUrl(peerUrl)) {
+        ownPublicUrl = `http://127.0.0.1:${port}`;
+      } else {
+        console.log("Starting quick tunnel (cloudflared -> ngrok)...");
+        try {
+          tunnel = await startAutoTunnel(port);
+          ownPublicUrl = tunnel.url;
+          daemon.setPublicUrl(ownPublicUrl);
+        } catch (err) {
+          await daemon.close();
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+      }
+    }
+
+    try {
+      console.log(`Handshaking with ${peerUrl}...`);
+      const remotePeerName = await performHandshake({
+        peerUrl,
+        peerToken,
+        ownPublicUrl,
+        localToken,
+        service,
+      });
+
+      daemon.registerPeer({
+        url: peerUrl,
+        token: peerToken,
+        label: remotePeerName,
+      });
+
+      console.log(`\nConnected to ${remotePeerName}. Run /walkie in your agent.`);
+      console.log("(Press Ctrl+C to disconnect and stop tunnel)");
+    } catch (err) {
+      tunnel?.stop();
+      await daemon.close();
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    return;
+  }
 
   if (command === "daemon") {
+    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
     const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
-    startDaemon({ port, dataDir, publicUrl: flags["public-url"] });
+    const publicUrl = flags["public-url"]?.trim() || undefined;
+    let token = flags.token?.trim() || undefined;
+
+    if (publicUrl && !token && flags.insecure !== "true") {
+      token = `wlk_${randomBytes(6).toString("hex")}`;
+    }
+
+    const daemon = startDaemon({ port, dataDir, publicUrl, token, repoRoot, service, version });
+    attachGracefulShutdown(daemon, () => null);
+
+    if (publicUrl && token) {
+      const cleanPublic = publicUrl.replace(/\/+$/, "");
+      console.log(`\nShare with your peer:`);
+      console.log(`  walkie join ${cleanPublic} --token ${token}\n`);
+    }
+    return;
+  }
+
+  if (command === "connect") {
+    const peerUrl = positional[0] ?? flags.url;
+    if (!peerUrl) {
+      console.error("Usage: walkie connect <peer_url> [--token <token>] [--label <name>] [--port 6789]");
+      process.exit(1);
+    }
+
+    const port = await resolveLocalPort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const res = await fetch(`${baseUrl}/local/connect`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          peer_url: peerUrl,
+          token: flags.token,
+          label: flags.label,
+        }),
+      });
+      console.log(await res.text());
+      if (!res.ok) process.exit(1);
+    } catch {
+      console.error(`Could not reach local walkie daemon on ${baseUrl}.`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (command === "peers") {
+    const port = await resolveLocalPort();
+    const res = await fetch(`http://127.0.0.1:${port}/local/peers`);
+    console.log(await res.text());
+    return;
+  }
+
+  if (command === "status") {
+    const port = await resolveLocalPort();
+    const res = await fetch(`http://127.0.0.1:${port}/local/status`);
+    console.log(await res.text());
     return;
   }
 
@@ -41,6 +341,7 @@ async function main() {
   }
 
   if (command === "hook") {
+    const port = await resolveLocalPort();
     await runClaudeHook(port);
     return;
   }
@@ -52,10 +353,11 @@ async function main() {
       process.exit(1);
     }
     const targetDir = path.resolve(flags.dir ?? process.cwd());
+    const initPort = Number(flags.port ?? 6789);
     runInit({
       targetDir,
       agent: agentArg,
-      port,
+      port: initPort,
       developer: flags.dev ?? "dev",
       service: flags.service ?? path.basename(targetDir),
     });
@@ -63,9 +365,11 @@ async function main() {
   }
 
   if (command === "send") {
+    const port = await resolveLocalPort();
     const payload = {
+      peer: flags.peer,
       target_url: flags.to,
-      repo_path: flags.repo ?? process.cwd(),
+      repo_path: flags.repo ?? repoRoot,
       developer: flags.dev ?? "dev",
       service: flags.service ?? "local-service",
       model: flags.model ?? "cli-test",
@@ -73,7 +377,7 @@ async function main() {
       thread_id: flags.thread,
       topic: flags.topic ?? "debug-session",
       intent: flags.intent ?? "QUESTION",
-      max_turns: flags["max-turns"] ? Number(flags["max-turns"]) : 8,
+      max_turns: flags["max-turns"] ? Number(flags["max-turns"]) : DEFAULT_MAX_TURNS,
       body: {
         summary: flags.summary ?? "No summary provided",
         details: flags.details ?? "",
@@ -84,7 +388,7 @@ async function main() {
       },
     };
 
-    const res = await fetch(`${baseUrl}/local/send`, {
+    const res = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
@@ -94,21 +398,25 @@ async function main() {
   }
 
   if (command === "inbox") {
+    const port = await resolveLocalPort();
     const qs = new URLSearchParams({ status: flags.status ?? "pending" });
     if (flags.thread) qs.set("thread_id", flags.thread);
-    const res = await fetch(`${baseUrl}/local/inbox?${qs.toString()}`);
+    if (flags.wait) qs.set("wait_sec", flags.wait);
+    const res = await fetch(`http://127.0.0.1:${port}/local/inbox?${qs.toString()}`);
     console.log(await res.text());
     return;
   }
 
   if (command === "outbox") {
-    const res = await fetch(`${baseUrl}/local/outbox`);
+    const port = await resolveLocalPort();
+    const res = await fetch(`http://127.0.0.1:${port}/local/outbox`);
     console.log(await res.text());
     return;
   }
 
   if (command === "retry") {
-    const res = await fetch(`${baseUrl}/local/retry`, {
+    const port = await resolveLocalPort();
+    const res = await fetch(`http://127.0.0.1:${port}/local/retry`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ message_id: flags.id }),
@@ -118,14 +426,19 @@ async function main() {
   }
 
   console.log(`Usage:
-  walkie init   [--dir <path>] [--agent copilot|claude|all] [--port 6789] [--dev <name>] [--service <svc>]
-  walkie daemon [--port 6789] [--data-dir .walkie] [--public-url https://...]
+  walkie host    [--port <p>] [--public-url https://...] [--token <secret>] [--service <svc>]
+  walkie join    <peer_url> --token <secret> [--public-url https://...] [--port <p>] [--service <svc>]
+  walkie status  [--port <p>]
+  walkie peers   [--port <p>]
+  walkie init    [--dir <path>] [--agent copilot|claude|all] [--port 6789] [--dev <name>] [--service <svc>]
+  walkie daemon  [--port <p>] [--data-dir .walkie] [--public-url https://...] [--token <secret>]
+  walkie connect <peer_url> [--token <secret>] [--label <name>]
   walkie mcp
-  walkie hook   [--port 6789]
-  walkie send   [--port 6789] --to <url> --topic <t> --intent <I> --summary <s> [--details <d>] [--thread <id>]
-  walkie inbox  [--port 6789] [--status pending|unread|all] [--thread <id>]
-  walkie outbox [--port 6789]
-  walkie retry  [--port 6789] [--id <message_id>]`);
+  walkie hook    [--port <p>]
+  walkie send    [--peer <name> | --to <url>] --topic <t> --intent <I> --summary <s> [--details <d>] [--thread <id>]
+  walkie inbox   [--status pending|unread|all] [--thread <id>] [--wait <sec>]
+  walkie outbox
+  walkie retry   [--id <message_id>]`);
 }
 
 main().catch((err) => {

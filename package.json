@@ -1,13 +1,33 @@
 {
   "name": "agent-walkie",
-  "version": "0.1.0",
+  "version": "1.1.0",
+  "description": "Local-first MCP shim and peer-to-peer HTTP daemon for cross-repo and cross-developer AI agent debugging.",
   "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "bin": {
     "walkie": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "ARCHITECTURE.md"
+  ],
+  "keywords": [
+    "mcp",
+    "claude-code",
+    "github-copilot",
+    "debugging",
+    "multi-agent",
+    "peer-to-peer",
+    "cloudflared"
+  ],
   "scripts": {
     "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/adapters',{recursive:true});fs.copyFileSync('src/adapters/SKILL.md','dist/adapters/SKILL.md');\"",
-    "dev": "tsx src/cli.ts"
+    "dev": "tsx src/cli.ts",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

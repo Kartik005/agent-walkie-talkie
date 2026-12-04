@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const DEFAULT_MAX_TURNS = 16;
+
 export const IntentSchema = z.enum([
   "INTRO",
   "QUESTION",
@@ -12,6 +14,11 @@ export const IntentSchema = z.enum([
 ]);
 
 export type Intent = z.infer<typeof IntentSchema>;
+
+export const TURN_CAP_EXEMPT_INTENTS: ReadonlySet<Intent> = new Set([
+  "CONFIRM_RESOLVE",
+  "NEEDS_HUMAN",
+]);
 
 export const DialsSchema = z.object({
   disclosure: z.number().int().min(1).max(10).default(4),
@@ -58,7 +65,7 @@ export const EnvelopeSchema = z.object({
   topic: z.string().min(1),
   timestamp: z.string().datetime(),
   turn: z.number().int().min(1),
-  max_turns: z.number().int().min(1).max(50).default(8),
+  max_turns: z.number().int().min(1).max(50).default(DEFAULT_MAX_TURNS),
   intent: IntentSchema,
   sender: SenderSchema,
   freshness: FreshnessSchema,
@@ -68,6 +75,7 @@ export const EnvelopeSchema = z.object({
 export type Envelope = z.infer<typeof EnvelopeSchema>;
 
 export const LocalSendRequestSchema = z.object({
+  peer: z.string().min(1).optional(),
   target_url: z.string().url().optional(),
   repo_path: z.string().optional(),
   developer: z.string().default("dev"),
@@ -77,10 +85,26 @@ export const LocalSendRequestSchema = z.object({
   thread_id: z.string().optional(),
   topic: z.string().min(1),
   intent: IntentSchema,
-  max_turns: z.number().int().min(1).max(50).default(8),
+  max_turns: z.number().int().min(1).max(50).default(DEFAULT_MAX_TURNS),
   dials: DialsSchema.partial().optional(),
   freshness: FreshnessSchema.optional(),
   body: BodySchema,
 });
 
 export type LocalSendRequest = z.infer<typeof LocalSendRequestSchema>;
+
+export const LocalConnectRequestSchema = z.object({
+  peer_url: z.string().url(),
+  token: z.string().min(1).optional(),
+  label: z.string().min(1).optional(),
+});
+
+export type LocalConnectRequest = z.infer<typeof LocalConnectRequestSchema>;
+
+export const HandshakeRequestSchema = z.object({
+  public_url: z.string().url(),
+  token: z.string().min(1).optional(),
+  peer_name: z.string().min(1),
+});
+
+export type HandshakeRequest = z.infer<typeof HandshakeRequestSchema>;

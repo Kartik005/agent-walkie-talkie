@@ -1,4 +1,4 @@
-const REDACTED = "[REDACTED]";
+const isAlreadyRedacted = (val: string) => val.startsWith("[REDACTED:");
 
 interface PatternRule {
   regex: RegExp;
@@ -9,28 +9,30 @@ const RULES: PatternRule[] = [
   // PEM private key blocks
   {
     regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-    replace: () => REDACTED,
+    replace: () => "[REDACTED:private_key]",
   },
   // Authorization Bearer / Basic tokens
   {
     regex: /\b(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]+=*)/gi,
-    replace: (_m, scheme, val) => (val === REDACTED ? `${scheme} ${val}` : `${scheme} ${REDACTED}`),
+    replace: (_m, scheme, val) =>
+      isAlreadyRedacted(val) ? `${scheme} ${val}` : `${scheme} [REDACTED:auth_token]`,
   },
   // Connection strings with embedded passwords (postgres://user:pass@host, mongodb+srv://...)
   {
     regex: /((?:https?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?):\/\/[^:\s/]+:)([^@\s/]+)(@)/gi,
-    replace: (_m, prefix, pass, at) => (pass === REDACTED ? `${prefix}${pass}${at}` : `${prefix}${REDACTED}${at}`),
+    replace: (_m, prefix, pass, at) =>
+      isAlreadyRedacted(pass) ? `${prefix}${pass}${at}` : `${prefix}[REDACTED:db_password]${at}`,
   },
   // Known API key prefixes (OpenAI/Anthropic/Stripe/GitHub/AWS/Slack)
   {
     regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
-    replace: () => REDACTED,
+    replace: () => "[REDACTED:api_key]",
   },
   // Generic key=value / key: value secrets
   {
     regex: /(\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)\b\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)/gi,
     replace: (_m, prefix, val, suffix) =>
-      val === REDACTED ? `${prefix}${val}${suffix}` : `${prefix}${REDACTED}${suffix}`,
+      isAlreadyRedacted(val) ? `${prefix}${val}${suffix}` : `${prefix}[REDACTED:secret]${suffix}`,
   },
 ];
 
