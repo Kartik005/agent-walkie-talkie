@@ -61,18 +61,25 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let tooLarge = false;
 
     req.on("data", (chunk: Buffer) => {
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error(`Payload too large (max ${MAX_BODY_BYTES} bytes)`));
-        req.destroy();
+        tooLarge = true;
         return;
       }
       chunks.push(chunk);
     });
 
     req.on("end", () => {
+      if (tooLarge) {
+        reject(Object.assign(
+          new Error(`Payload too large (max ${MAX_BODY_BYTES} bytes)`),
+          { statusCode: 413 },
+        ));
+        return;
+      }
       try {
         const raw = Buffer.concat(chunks).toString("utf8");
         resolve(raw ? JSON.parse(raw) : {});
@@ -642,7 +649,8 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       return sendJson(res, 404, { error: "Not found" });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Internal server error";
-      return sendJson(res, 400, { error: msg });
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      return sendJson(res, statusCode ?? 400, { error: msg });
     }
   });
 

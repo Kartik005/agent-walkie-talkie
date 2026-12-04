@@ -141,7 +141,7 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 - Localhost mode: envelopes stay on `127.0.0.1`, but tool outputs enter your coding agent and leave to your model provider under its data policy.
 - Remote mode: `Local agent → local daemon → Cloudflare/ngrok tunnel (TLS terminated by tunnel provider) → peer daemon → peer agent → peer's model provider`.
 
-Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. `npm test` builds and runs the initial built-in `node:test` suite.
+Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. Security and protocol invariants are pinned by [`src/test/v1.2.test.ts`](./src/test/v1.2.test.ts) (`npm test`).
 
 ## Limitations
 

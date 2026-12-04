@@ -6,6 +6,7 @@
 - `src/daemon/store.ts:15-19,63-120,185-329,330-476`
 - `src/daemon/live.ts:1-152`
 - `src/protocol/schema.ts:18-21,61-94`
+- `src/test/v1.2.test.ts:30-365`
 
 ## Current Behavior (Code-Verified)
 - Daemon binds `127.0.0.1` by default; `/health`, `/_shutdown`, `/handshake`, `/message`, `/local/*`, outbox, inbox, memory, and live routes are handled in one HTTP server. [`src/daemon/server.ts:116-143,175-267`]
@@ -22,6 +23,7 @@
 - Outbox records are disk-first, limit to five attempts, poll every second, and use 1/2/4/8/16-second backoff. [`src/daemon/store.ts:330-476`]
 - 4xx delivery fails fast; 5xx/network failures retry, subject to attempt limits. [`src/daemon/store.ts:438-476`]
 - Unknown turns set HTTP 404; normal turn cap is 16 with `CONFIRM_RESOLVE` and `NEEDS_HUMAN` exempt. [`src/protocol/schema.ts:18-21,68-88`]
+- P1 tests verify SSRF blocking and handshake-bound peers, proxy-header rejection, 64 KB `/message` rejection, scrubber coverage with git SHA preservation, and both resolution bypass intents. [`src/test/v1.2.test.ts:157-365`]
 
 ## Contracts & Invariants (Do Not Break)
 - Loopback-only controls must not become tunnel-reachable.
@@ -31,6 +33,6 @@
 - Preserve crash-safe inbox/outbox state and `message_id` deduplication.
 
 ## Known Gaps / v1.2 Hooks
-- Expand automated tests beyond the initial P0 baseline to loopback, proxy-header, SSRF, 64 KB cap, scrubber, and `max_turns` exemptions.
-- Initial P0 tests cover config loading, public URL token rejection, token matching, unknown threads, and the normal turn cap. [`src/test/v1.2.test.ts:20-137`, `package.json:30`]
+- Automated P0/P1 coverage is complete for the listed invariants; retain and expand it for loopback direct-send edge cases and additional protocol/auth regressions.
+- P1 test references: SSRF and peer binding `src/test/v1.2.test.ts:157-207`, proxy headers `src/test/v1.2.test.ts:209-238`, payload cap `src/test/v1.2.test.ts:240-262`, scrubber `src/test/v1.2.test.ts:264-289`, and turn exemptions `src/test/v1.2.test.ts:291-365`.
 - Add size limits for memory/live payload data if needed before larger protocol surfaces expose it.
