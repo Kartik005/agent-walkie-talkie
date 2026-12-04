@@ -25,8 +25,9 @@
     "cloudflared"
   ],
   "scripts": {
-    "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/adapters',{recursive:true});fs.copyFileSync('src/adapters/SKILL.md','dist/adapters/SKILL.md');\"",
+    "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/adapters',{recursive:true});fs.mkdirSync('dist/test',{recursive:true});fs.copyFileSync('src/adapters/SKILL.md','dist/adapters/SKILL.md');fs.copyFileSync('src/test/package.json','dist/test/package.json');\"",
     "dev": "tsx src/cli.ts",
+    "test": "npm run build && node --test dist/test",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

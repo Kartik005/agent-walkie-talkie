@@ -1,18 +1,18 @@
 # Current State & v1.2 Backlog (Update End of Every Chat)
 
-- **Latest Tag:** `v1.1.0` (MIT `LICENSE` added; code-verified `README.md` shipped; local + Cloudflare Quick Tunnel smoke tests passed manually on Windows PowerShell).
+- **Latest State:** v1.2 P0 implemented (config loader, fail-closed remote daemon auth, initial `node:test` suite).
 - **Working Split:** Gemini Web (architecture, threat review, specs) + local GitHub Copilot Fusion (code edits, `file:line` audits, test execution), synced via `docs/kt/`.
 
-## Known v1.1.0 Code Gaps (Verified by Audit)
-1. **`.walkie/config.json` is inert:** `walkie init` writes `port`, `max_turns`, `memory_mode: "lazy"`, and `default_dials`, but runtime TypeScript never reads it (`src/adapters/init.ts:62-85`).
-2. **Conditional remote auth on raw `walkie daemon`:** `/handshake` and `/message` enforce `X-Walkie-Token` only when a token is set (`src/daemon/server.ts:209-213, 237-243`). Safe in `host`/`join`, footgun if `--public-url` is passed to `walkie daemon` without `--token`.
-3. **No automated test suite:** `package.json` has no `test` script; security invariants (SSRF, token auth, 404 thread check, 64 KB cap, scrubber) are only manually verified.
+## Verified P0 State
+1. **Runtime config:** `src/config.ts:35-108` loads effective `<dataDir>/config.json` and validates known values. CLI/env/config/default precedence is implemented for port and `max_turns`; default dials are loaded for CLI/MCP sends.
+2. **Remote auth:** raw `walkie daemon --public-url` refuses missing or whitespace-only `--token` (`src/cli.ts:307-325`, `src/daemon/server.ts:122-124`). Remote `/handshake` and `/message` fail closed (`src/daemon/server.ts:218-221,246-249`).
+3. **Automated baseline:** `package.json:30` runs `npm run build && node --test dist/test`; `src/test/v1.2.test.ts:20-137` covers config, public auth rejection, token matching, unknown threads, and `max_turns`.
 
 ## Prioritized v1.2 Backlog
-1. **P0 — Config Loader & Remote Auth Guard (`modules/config-and-dials.md`, `modules/daemon-and-security.md`):**
-   - Load `.walkie/config.json` at runtime with explicit precedence (`CLI flag > env var > .walkie/config.json > code default`).
-   - Fail closed if `walkie daemon --public-url` is invoked without `--token` (or auto-generate `wlk_*`).
-   - Decide which dials stay prompt-policy vs. gain daemon-side enforcement (e.g., `disclosure` / `max_turns` caps).
+1. **P0 — Config Loader & Remote Auth Guard (`modules/config-and-dials.md`, `modules/daemon-and-security.md`) — complete**
+   - Runtime config loader and precedence are implemented.
+   - Raw remote daemon startup is fail-closed.
+   - Dials remain Zod-validated prompt metadata; `memory_mode` remains a loaded P0 setting pending P2 semantics.
 2. **P1 — Automated Security & Protocol Tests (`modules/daemon-and-security.md`):**
    - Add Node built-in `node:test` suite pinning auth `401/403`, loopback proxy-header rejection, SSRF block, 64 KB cap, scrubber patterns, unknown `thread_id` `404`, and `max_turns` exemptions.
 3. **P2 — Memory Freshness & Eviction (`modules/memory.md`):**

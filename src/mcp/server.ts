@@ -13,6 +13,7 @@ import {
   unregisterLocalPeer,
 } from "../daemon/registry.js";
 import { DEFAULT_MAX_TURNS } from "../protocol/schema.js";
+import { envMaxTurns, envPort, loadConfig } from "../config.js";
 
 const EXPLICIT_DAEMON_URL = process.env.WALKIE_DAEMON_URL?.trim().replace(/\/+$/, "");
 const REPO_PATH = path.resolve(process.env.WALKIE_REPO_PATH ?? process.cwd());
@@ -20,6 +21,7 @@ const DEFAULT_DEV = process.env.WALKIE_DEV ?? "dev";
 const DEFAULT_SERVICE = process.env.WALKIE_SERVICE ?? path.basename(REPO_PATH);
 const DEFAULT_MODEL = process.env.WALKIE_MODEL ?? "unknown-model";
 const DEFAULT_EFFORT = process.env.WALKIE_EFFORT ?? "medium";
+const CONFIG = loadConfig({ repoRoot: REPO_PATH });
 
 function readPackageVersion(): string {
   try {
@@ -90,7 +92,31 @@ function resolveDaemonCommand(port: number, dataDir: string): { cmd: string; arg
 let inFlightEnsure: Promise<string> | null = null;
 
 async function ensureDaemonUrl(): Promise<string> {
-  // 1. Always prefer an active daemon registered for this exact repo (e.g., `walkie host` / `walkie join`)
+  // 1. Explicit port/env URL overrides repository registry and config.
+  const configuredPort = envPort();
+  if (configuredPort !== undefined) {
+    const health = await probeDaemonHealth(configuredPort);
+    if (health) {
+      const sameRepo =
+        !health.repo_root || normalizeRepoPath(health.repo_root) === normalizeRepoPath(REPO_PATH);
+      if (sameRepo) return `http://127.0.0.1:${configuredPort}`;
+    }
+  }
+
+  const explicitPort = parseLoopbackPort(EXPLICIT_DAEMON_URL);
+  if (EXPLICIT_DAEMON_URL && explicitPort === null) {
+    return EXPLICIT_DAEMON_URL;
+  }
+  if (explicitPort !== null) {
+    const health = await probeDaemonHealth(explicitPort);
+    if (health) {
+      const sameRepo =
+        !health.repo_root || normalizeRepoPath(health.repo_root) === normalizeRepoPath(REPO_PATH);
+      if (sameRepo) return `http://127.0.0.1:${explicitPort}`;
+    }
+  }
+
+  // 2. Prefer an active daemon registered for this exact repo (e.g., `walkie host` / `walkie join`)
   const registered = await findLiveDaemonForRepo(REPO_PATH);
   if (registered) {
     const versionDrifted =
@@ -101,14 +127,9 @@ async function ensureDaemonUrl(): Promise<string> {
     await shutdownStaleDaemon(registered.entry.port);
   }
 
-  // 2. If WALKIE_DAEMON_URL points to a non-loopback address, use it as-is
-  const explicitPort = parseLoopbackPort(EXPLICIT_DAEMON_URL);
-  if (EXPLICIT_DAEMON_URL && explicitPort === null) {
-    return EXPLICIT_DAEMON_URL;
-  }
-
-  // 3. Check explicit loopback port (guarding against cross-repo port squatting)
+  // 3. Check explicit loopback port again (guarding against cross-repo port squatting)
   let preferredPort: number | undefined;
+  if (configuredPort !== undefined) preferredPort = configuredPort;
   if (explicitPort !== null) {
     const health = await probeDaemonHealth(explicitPort);
     if (health) {
@@ -131,7 +152,7 @@ async function ensureDaemonUrl(): Promise<string> {
   // 4. Auto-spawn a detached local daemon (deduplicated within this process)
   if (!inFlightEnsure) {
     inFlightEnsure = (async () => {
-      const port = preferredPort ?? (await findFreePort(6789));
+      const port = preferredPort ?? (await findFreePort(CONFIG.port));
       const dataDir = path.join(REPO_PATH, ".walkie");
       mkdirSync(dataDir, { recursive: true });
       const logFd = openSync(path.join(dataDir, "daemon.log"), "a");
@@ -344,8 +365,8 @@ export async function startMcpServer(): Promise<void> {
           effort: args.effort ?? DEFAULT_EFFORT,
           topic: args.topic,
           intent: "INTRO",
-          max_turns: args.max_turns ?? DEFAULT_MAX_TURNS,
-          dials: args.dials,
+          max_turns: args.max_turns ?? envMaxTurns() ?? CONFIG.maxTurns,
+          dials: args.dials ?? CONFIG.defaultDials,
           freshness: { mode: "git_verified", files_checked: [] },
           body: {
             summary: args.summary,
@@ -429,7 +450,7 @@ export async function startMcpServer(): Promise<void> {
           thread_id: args.thread_id,
           topic: args.topic,
           intent: args.intent,
-          dials: args.dials,
+          dials: args.dials ?? CONFIG.defaultDials,
           freshness: {
             mode: args.freshness_mode ?? "fresh_read",
             files_checked: args.files_checked ?? [],

@@ -115,10 +115,11 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 | `WALKIE_REPO_PATH` | Target repo directory | `.mcp.json` env | User / workspace | No |
 | `WALKIE_DEV` / `WALKIE_SERVICE` | Init `--dev` / `--service` | `.mcp.json` env | User / workspace | Sent as envelope metadata |
 | `WALKIE_DAEMON_URL` | Unset (manual override) | Env var | User / workspace | No (unless set remote) |
-| `max_turns` | `16` | Protocol schema default | Code / caller | Sent as envelope metadata |
-| `dials` (`disclosure`, `trust`, `autonomy`, `instrumentation`) | `4`, `4`, `4`, `3` (`1–10`) | Envelope metadata / `SKILL.md` | Local agent / prompt | Read-only metadata (prompt policy) |
+| `WALKIE_PORT` / `WALKIE_MAX_TURNS` | Unset | Env vars | User / workspace | Port / envelope metadata |
+| `max_turns` | `16` | CLI/env/config/schema | Code / caller | Sent as envelope metadata |
+| `dials` (`disclosure`, `trust`, `autonomy`, `instrumentation`) | `4`, `4`, `4`, `3` (`1–10`) | `.walkie/config.json`, envelope metadata / `SKILL.md` | Local agent / prompt | Read-only metadata (prompt policy) |
 
-**Resolution order:** MCP resolves `active registered repo daemon → WALKIE_DAEMON_URL → auto-spawn on free loopback port`; CLI utilities resolve `explicit --port → live registry → 6789`. `walkie init` writes `.walkie/config.json` (including `memory_mode: "lazy"` and `default_dials`), but runtime TypeScript does not read `.walkie/config.json` yet. **Upper bound & enforcement:** remote peers cannot alter local config or loosen local dials; port, token auth, SSRF allowlist, `64 KB` cap, and `max_turns` are code-enforced, whereas `dials` are validated (`1–10`) by schema and act as local prompt guidance (`SKILL.md` / `/walkie`) with no daemon branch acting on their values. Inspect live state with `walkie status --port <p>` and `walkie peers --port <p>`.
+**Resolution order:** config is read from effective `.walkie/config.json` under the repo/data directory. Known settings use `CLI flag > env var > config file > code default`. Daemon startup uses `--port > WALKIE_PORT > config port > 6789`, with automatic port increment when no explicit/env port is selected. Client/MCP lookup uses explicit port/env > live repo daemon or MCP URL > config port > 6789. Unknown keys warn on stderr; malformed JSON or invalid known values fail on stderr. **Upper bound & enforcement:** remote peers cannot alter local config or loosen local dials; port, token auth, SSRF allowlist, `64 KB` cap, and `max_turns` are code-enforced, whereas `dials` are validated (`1–10`) by schema and act as local prompt guidance (`SKILL.md` / `/walkie`) with no daemon branch acting on their values. Inspect live state with `walkie status --port <p>` and `walkie peers --port <p>`.
 
 ## Security
 
@@ -128,7 +129,7 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 
 | Threat | Control | Where it stops |
 |---|---|---|
-| Unauthenticated remote requests | With a token set, `/message` and `/handshake` check `X-Walkie-Token` via `timingSafeEqual`; `/local/*` blocks non-loopback and proxy headers. | Loopback processes can call `/local/*` without a token; raw `walkie daemon` without `--token` has no remote auth. |
+| Unauthenticated remote requests | Non-local `/message` and `/handshake` fail closed on `X-Walkie-Token` (`timingSafeEqual`); `--public-url` requires `--token`; `/local/*` rejects non-loopback/proxy headers. | Local loopback processes can call `/local/*`, `/message`, and `/handshake` without a token. |
 | Agent redirects traffic (SSRF) | `/local/send` rejects non-loopback targets unless bound via terminal `join`, `connect`, `handshake`, or an active thread. | Loopback ports on `127.0.0.1` and bound peer tunnel URLs remain reachable. |
 | Peer prompt-injects local agent | Payloads cap at `65,536` bytes (`64 KB`) and wrap in `<untrusted_peer_message>` with closing tags escaped. | Framing is not an authorization boundary; local actions rely on agent approval gates. |
 | Secrets leak in turns or chat | Tokens stay in daemon memory; outbound regex scrubber replaces PEM, Bearer/Basic, DB URI, API prefix, and key/value secrets. | Heuristic redaction misses unstructured secrets in prose; `--token` appears in shell history. |
@@ -140,17 +141,16 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 - Localhost mode: envelopes stay on `127.0.0.1`, but tool outputs enter your coding agent and leave to your model provider under its data policy.
 - Remote mode: `Local agent → local daemon → Cloudflare/ngrok tunnel (TLS terminated by tunnel provider) → peer daemon → peer agent → peer's model provider`.
 
-Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. No automated security test suite exists in `package.json` yet; controls are currently verified manually.
+Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. `npm test` builds and runs the initial built-in `node:test` suite.
 
 ## Limitations
 
-- `.walkie/config.json` (including `memory_mode: "lazy"` and `default_dials`) is scaffolded by `walkie init` but not read at runtime yet.
 - Remote sessions are 1-to-1 and ephemeral; `Ctrl+C` destroys the tunnel and session token with no reconnect replay.
 - No end-to-end encryption above tunnel TLS; Cloudflare or ngrok can inspect payloads in transit.
 - On Windows, `~/.walkie/local-peers.json` does not enforce POSIX `0600` or custom NTFS ACLs.
 - No `--lan` bind flag; non-tunnel networking requires `--public-url` with your own reverse proxy or VPN route.
 - `walkie host` prints the `walkie join` line to stdout and does not copy it to the clipboard.
-- Automated tests and multi-OS CI are not configured yet; verified manually on Windows PowerShell.
+- Multi-OS CI is not configured yet; verified on Windows PowerShell.
 - Peer names use service names (e.g., `billing-service`), not `service@branch`.
 
 ## Links

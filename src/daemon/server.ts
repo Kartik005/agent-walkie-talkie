@@ -52,6 +52,11 @@ function safeTokenMatch(expected: string, actual: string): boolean {
   return timingSafeEqual(a, b);
 }
 
+export function hasValidRemoteAuth(sessionToken: string | undefined, headerToken: string): boolean {
+  if (!sessionToken || !headerToken) return false;
+  return safeTokenMatch(sessionToken, headerToken);
+}
+
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -114,6 +119,9 @@ export interface DaemonHandle {
 }
 
 export function startDaemon(opts: DaemonOptions): DaemonHandle {
+  if (opts.publicUrl?.trim() && !opts.token?.trim()) {
+    throw new Error("Refusing to start remote daemon: --public-url requires a non-empty --token.");
+  }
   const liveWatcher = new LiveLogWatcher();
   const inboxEvents = new EventEmitter();
   const connectedPeers = new Map<string, ConnectedPeer>();
@@ -207,9 +215,9 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 1c. Mutual peer handshake (called by `walkie join`)
       if (req.method === "POST" && url.pathname === "/handshake") {
-        if (!isLocalClient(req) && sessionToken) {
+        if (!isLocalClient(req)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
-          if (!headerToken || !safeTokenMatch(sessionToken, headerToken)) {
+          if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
           }
         }
@@ -235,9 +243,9 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 2. Peer-to-peer async receiver
       if (req.method === "POST" && url.pathname === "/message") {
-        if (!isLocalClient(req) && sessionToken) {
+        if (!isLocalClient(req)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
-          if (!headerToken || !safeTokenMatch(sessionToken, headerToken)) {
+          if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
           }
         }

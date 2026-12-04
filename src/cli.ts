@@ -11,6 +11,7 @@ import { findFreePort, findLiveDaemonForRepo, unregisterLocalPeer } from "./daem
 import { isLoopbackUrl, startDaemon, type DaemonHandle } from "./daemon/server.js";
 import { startAutoTunnel, type TunnelHandle } from "./daemon/tunnel.js";
 import { DEFAULT_MAX_TURNS } from "./protocol/schema.js";
+import { envMaxTurns, envPort, loadConfig, resolveDataDir } from "./config.js";
 
 function readPackageVersion(): string {
   try {
@@ -148,18 +149,37 @@ async function main() {
   const repoRoot = path.resolve(flags["repo-root"] ?? process.cwd());
   const service = flags.service ?? path.basename(repoRoot);
   const version = readPackageVersion();
+  const effectiveDataDir = resolveDataDir(repoRoot, flags["data-dir"]);
+  const config = loadConfig({ repoRoot, dataDir: effectiveDataDir });
 
   // Resolve local port for CLI utility commands if not explicitly passed
   const resolveLocalPort = async (): Promise<number> => {
-    if (flags.port) return Number(flags.port);
+    if (flags.port) {
+      const value = Number(flags.port);
+      if (!Number.isInteger(value) || value < 1 || value > 65535) {
+        throw new Error("Invalid --port: expected integer from 1 to 65535");
+      }
+      return value;
+    }
+    const env = envPort();
+    if (env !== undefined) return env;
     const live = await findLiveDaemonForRepo(repoRoot);
-    return live?.entry.port ?? 6789;
+    return live?.entry.port ?? config.port;
   };
 
   if (command === "host") {
-    const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
+    const dataDir = effectiveDataDir;
     await stopExistingRepoDaemon(repoRoot);
-    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
+    const configuredPort =
+      flags.port !== undefined
+        ? Number(flags.port)
+        : envPort() ?? config.port;
+    if (!Number.isInteger(configuredPort) || configuredPort < 1 || configuredPort > 65535) {
+      throw new Error("Invalid port: expected integer from 1 to 65535");
+    }
+    const port = flags.port !== undefined || envPort() !== undefined
+      ? configuredPort
+      : await findFreePort(configuredPort);
     const token = flags.token?.trim() || `wlk_${randomBytes(6).toString("hex")}`;
     let tunnel: TunnelHandle | null = null;
 
@@ -209,9 +229,18 @@ async function main() {
       process.exit(1);
     }
 
-    const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
+    const dataDir = effectiveDataDir;
     await stopExistingRepoDaemon(repoRoot);
-    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
+    const configuredPort =
+      flags.port !== undefined
+        ? Number(flags.port)
+        : envPort() ?? config.port;
+    if (!Number.isInteger(configuredPort) || configuredPort < 1 || configuredPort > 65535) {
+      throw new Error("Invalid port: expected integer from 1 to 65535");
+    }
+    const port = flags.port !== undefined || envPort() !== undefined
+      ? configuredPort
+      : await findFreePort(configuredPort);
     const localToken = `wlk_${randomBytes(6).toString("hex")}`;
     let tunnel: TunnelHandle | null = null;
 
@@ -273,13 +302,25 @@ async function main() {
   }
 
   if (command === "daemon") {
-    const port = flags.port ? Number(flags.port) : await findFreePort(6789);
-    const dataDir = path.resolve(flags["data-dir"] ?? ".walkie");
+    const dataDir = effectiveDataDir;
+    const configuredPort =
+      flags.port !== undefined
+        ? Number(flags.port)
+        : envPort() ?? config.port;
+    if (!Number.isInteger(configuredPort) || configuredPort < 1 || configuredPort > 65535) {
+      throw new Error("Invalid port: expected integer from 1 to 65535");
+    }
+    const port = flags.port !== undefined || envPort() !== undefined
+      ? configuredPort
+      : await findFreePort(configuredPort);
     const publicUrl = flags["public-url"]?.trim() || undefined;
     let token = flags.token?.trim() || undefined;
 
-    if (publicUrl && !token && flags.insecure !== "true") {
-      token = `wlk_${randomBytes(6).toString("hex")}`;
+    if (publicUrl && (!token || token.length === 0)) {
+      console.error(
+        "Refusing to start remote daemon: --public-url requires a non-empty --token.",
+      );
+      process.exit(1);
     }
 
     const daemon = startDaemon({ port, dataDir, publicUrl, token, repoRoot, service, version });
@@ -366,6 +407,13 @@ async function main() {
 
   if (command === "send") {
     const port = await resolveLocalPort();
+    const maxTurns =
+      flags["max-turns"] !== undefined
+        ? Number(flags["max-turns"])
+        : envMaxTurns() ?? config.maxTurns;
+    if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 50) {
+      throw new Error("Invalid max_turns: expected integer from 1 to 50");
+    }
     const payload = {
       peer: flags.peer,
       target_url: flags.to,
@@ -377,7 +425,8 @@ async function main() {
       thread_id: flags.thread,
       topic: flags.topic ?? "debug-session",
       intent: flags.intent ?? "QUESTION",
-      max_turns: flags["max-turns"] ? Number(flags["max-turns"]) : DEFAULT_MAX_TURNS,
+      max_turns: maxTurns,
+      dials: config.defaultDials,
       body: {
         summary: flags.summary ?? "No summary provided",
         details: flags.details ?? "",
