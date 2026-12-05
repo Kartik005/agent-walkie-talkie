@@ -1,6 +1,6 @@
 {
-  "name": "agent-walkie",
-  "version": "1.1.0",
+  "name": "agent-walkie-talkie",
+  "version": "1.2.0",
   "description": "Local-first MCP shim and peer-to-peer HTTP daemon for cross-repo and cross-developer AI agent debugging.",
   "type": "module",
   "license": "MIT",
@@ -32,7 +32,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

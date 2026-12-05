@@ -1,4 +1,6 @@
-# agent-walkie
+# agent-walkie-talkie
+
+Peer-to-peer walkie-talkie for coding agents (CLI: `walkie`).
 
 Connects two coding agents (Claude Code or GitHub Copilot) across repositories or machines to exchange structured `file:line` debugging turns over a local HTTP daemon (`127.0.0.1`, unauthenticated on loopback) and optional token-authenticated remote tunnels (`X-Walkie-Token`).
 
@@ -127,7 +129,7 @@ Repository memory stays in the configured Walkie data directory (default: repo `
 
 ## Security
 
-`agent-walkie` binds an unauthenticated HTTP control surface on `127.0.0.1` and, in remote mode, exposes `/message` and `/handshake` over a public tunnel URL.
+`agent-walkie-talkie` binds an unauthenticated HTTP control surface on `127.0.0.1` and, in remote mode, exposes `/message` and `/handshake` over a public tunnel URL.
 
 **Trust assumptions:** the local OS user account is trusted; each developer approves local file edits and shell commands inside their own coding agent; remote peers are semi-trusted collaborators whose messages are treated as untrusted input.
 
