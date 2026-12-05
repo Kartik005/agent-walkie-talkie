@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { LiveLogWatcher } from "./live.js";
-import { checkFreshness, updateMemory } from "./memory.js";
+import { checkFreshness, MemoryError, updateMemory } from "./memory.js";
 import {
   DialsSchema,
   EnvelopeSchema,
@@ -14,6 +14,7 @@ import {
   type Envelope,
 } from "../protocol/schema.js";
 import { scrubObject } from "../protocol/scrubber.js";
+import { loadConfig } from "../config.js";
 import { inspectGit } from "./git.js";
 import { discoverLocalPeers, registerLocalPeer, unregisterLocalPeer } from "./registry.js";
 import { WalkieStore, type ThreadRecord } from "./store.js";
@@ -586,7 +587,8 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       if (req.method === "POST" && url.pathname === "/local/freshness") {
         const raw = (await readJsonBody(req)) as { repo_path?: string };
         const repoPath = raw.repo_path ?? repoRoot;
-        return sendJson(res, 200, checkFreshness(repoPath));
+        const memoryMode = loadConfig({ repoRoot, dataDir: opts.dataDir }).memoryMode;
+        return sendJson(res, 200, checkFreshness(opts.dataDir, repoPath, { memoryMode }));
       }
 
       // 8. Update per-repo .walkie/ memory
@@ -603,11 +605,16 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
         if (!raw.content?.trim()) {
           return sendJson(res, 400, { error: "content is required" });
         }
+        const memoryMode = loadConfig({ repoRoot, dataDir: opts.dataDir }).memoryMode;
         const result = updateMemory(
+          opts.dataDir,
           raw.repo_path ?? repoRoot,
-          raw.target,
-          raw.content,
-          raw.related_files ?? [],
+          {
+            target: raw.target,
+            content: raw.content,
+            related_files: raw.related_files,
+          },
+          { memoryMode },
         );
 
         return sendJson(res, 200, { saved: true, ...result });
@@ -650,7 +657,10 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Internal server error";
       const statusCode = (err as { statusCode?: number })?.statusCode;
-      return sendJson(res, statusCode ?? 400, { error: msg });
+      return sendJson(res, statusCode ?? 400, {
+        error: msg,
+        ...(err instanceof MemoryError ? { code: err.code } : {}),
+      });
     }
   });
 

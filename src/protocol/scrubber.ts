@@ -25,7 +25,7 @@ const RULES: PatternRule[] = [
   },
   // Known API key prefixes (OpenAI/Anthropic/Stripe/GitHub/AWS/Slack)
   {
-    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
     replace: () => "[REDACTED:api_key]",
   },
   // Generic key=value / key: value secrets

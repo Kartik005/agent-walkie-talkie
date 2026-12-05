@@ -103,6 +103,8 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 - **Sends network messages:** `walkie_session_start` (runs `git` freshness check and sends `INTRO`), `walkie_send` (queues structured turns to disk outbox), `walkie_live_arm` (coordinates `LIVE_ARM`/`LIVE_ACK` log capture by `correlation_id`).
 - **Prompt workflow:** `/walkie` (guides status check, 3-bullet `Peer`/`Context`/`First Ask` confirmation gate, proof-backed turns, two-way `PROPOSE_RESOLVE` → `CONFIRM_RESOLVE`, and 4-part Resolution Summary).
 
+Repository memory stays in the configured Walkie data directory (default: repo `.walkie/`) and is not sent to peers. `memory_mode` supports `lazy` (default cache), `off` (no memory reads/writes), and `strict` (exact clean Git commit only); see [memory freshness and limits](./docs/kt/modules/memory.md). `/walkie` injects only a bounded, scrubbed memory hint when enabled.
+
 **Indirect execution surface:** `walkie init` registers shell hook commands (`walkie hook`) in `.github/hooks/walkie.json` and `.claude/settings.json` that execute on editor session events, and incoming peer text enters the LLM context where your agent can propose local tool calls subject to your approval gates.
 
 ## Configuration
@@ -116,10 +118,12 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 | `WALKIE_DEV` / `WALKIE_SERVICE` | Init `--dev` / `--service` | `.mcp.json` env | User / workspace | Sent as envelope metadata |
 | `WALKIE_DAEMON_URL` | Unset (manual override) | Env var | User / workspace | No (unless set remote) |
 | `WALKIE_PORT` / `WALKIE_MAX_TURNS` | Unset | Env vars | User / workspace | Port / envelope metadata |
+| `WALKIE_MEMORY_MODE` | Unset (`lazy`) | Env var; overrides `memory_mode` | User / workspace | No |
+| `memory_mode` | `lazy` | `.walkie/config.json` (`lazy`, `off`, `strict`) | Local config | No |
 | `max_turns` | `16` | CLI/env/config/schema | Code / caller | Sent as envelope metadata |
 | `dials` (`disclosure`, `trust`, `autonomy`, `instrumentation`) | `4`, `4`, `4`, `3` (`1–10`) | `.walkie/config.json`, envelope metadata / `SKILL.md` | Local agent / prompt | Read-only metadata (prompt policy) |
 
-**Resolution order:** config is read from effective `.walkie/config.json` under the repo/data directory. Known settings use `CLI flag > env var > config file > code default`. Daemon startup uses `--port > WALKIE_PORT > config port > 6789`, with automatic port increment when no explicit/env port is selected. Client/MCP lookup uses explicit port/env > live repo daemon or MCP URL > config port > 6789. Unknown keys warn on stderr; malformed JSON or invalid known values fail on stderr. **Upper bound & enforcement:** remote peers cannot alter local config or loosen local dials; port, token auth, SSRF allowlist, `64 KB` cap, and `max_turns` are code-enforced, whereas `dials` are validated (`1–10`) by schema and act as local prompt guidance (`SKILL.md` / `/walkie`) with no daemon branch acting on their values. Inspect live state with `walkie status --port <p>` and `walkie peers --port <p>`.
+**Resolution order:** config is read from effective `.walkie/config.json` under the repo/data directory. Known settings use `CLI flag > env var > config file > code default` where applicable; memory mode uses `WALKIE_MEMORY_MODE > memory_mode > lazy`. Daemon startup uses `--port > WALKIE_PORT > config port > 6789`, with automatic port increment when no explicit/env port is selected. Client/MCP lookup uses explicit port/env > live repo daemon or MCP URL > config port > 6789. Unknown keys warn on stderr; malformed JSON or invalid known values fail on stderr. **Upper bound & enforcement:** remote peers cannot alter local config or loosen local dials; port, token auth, SSRF allowlist, `64 KB` cap, and `max_turns` are code-enforced, whereas `dials` are validated (`1–10`) by schema and act as local prompt guidance (`SKILL.md` / `/walkie`) with no daemon branch acting on their values. Inspect live state with `walkie status --port <p>` and `walkie peers --port <p>`.
 
 ## Security
 
@@ -141,7 +145,7 @@ Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.m
 - Localhost mode: envelopes stay on `127.0.0.1`, but tool outputs enter your coding agent and leave to your model provider under its data policy.
 - Remote mode: `Local agent → local daemon → Cloudflare/ngrok tunnel (TLS terminated by tunnel provider) → peer daemon → peer agent → peer's model provider`.
 
-Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. Security and protocol invariants are pinned by [`src/test/v1.2.test.ts`](./src/test/v1.2.test.ts) (`npm test`).
+Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. Security, protocol, and memory invariants are pinned by the tests in [`src/test/`](./src/test) (`npm test`).
 
 ## Limitations
 

@@ -1,32 +1,58 @@
-# Memory
+# Local Repository Memory
 
-## Owning Files (paste these alongside this KT file)
-- `src/daemon/memory.ts:10-100`
-- `src/daemon/git.ts:3-50`
-- `src/daemon/server.ts:545-575`
-- `src/mcp/server.ts:590-615`
-- `src/adapters/init.ts:62-85`
+## Files and location
 
-## Current Behavior (Code-Verified)
-- `walkie_session_start` invokes server freshness checks and sends `INTRO` metadata. [`src/mcp/server.ts:277-347`]
-- Freshness reads `.walkie/service-card.md` and `.walkie/lessons.md`; it extracts `last_synced_sha` only from the service card. [`src/daemon/memory.ts:10-48`]
-- Git snapshot returns short SHA, branch, dirty files, and `is_git_repo`; missing Git returns `no-git`/`unknown`. [`src/daemon/git.ts:3-33`]
-- Freshness forces refresh when no service card exists, a SHA is unreachable, or current diff/dirty files are non-empty. [`src/daemon/memory.ts:24-48`]
-- `/local/freshness` accepts `repo_path` and delegates to `checkFreshness`; `/local/memory` validates `service-card` or `lessons` and non-empty content. [`src/daemon/server.ts:545-575`]
-- `walkie_memory_update` writes a service card or appends lessons. [`src/mcp/server.ts:590-615`]
-- A service card is overwritten at `.walkie/service-card.md` with current SHA, branch, timestamp, and related files. [`src/daemon/memory.ts:57-75`]
-- Lessons append to `.walkie/lessons.md`, stamped with date, short SHA, branch, and related files. [`src/daemon/memory.ts:77-100`]
-- `.walkie/config.json`, inbox, outbox, threads, audit/log, live captures, and memory share the repo `.walkie/` data tree.
-- `memory_mode: "lazy"` is init-only; no source reads or enforces it. [`src/adapters/init.ts:62-76`]
+- `service-card.md` is an overwrite-only snapshot of verified service contracts and key paths.
+- `lessons.md` stores confirmed root causes and fixes as separate, deduplicated entries.
+- Both files live in the configured Walkie data directory. The default is `<repo>/.walkie`; a custom `--data-dir` changes the location. Memory is local and is not sent to a peer.
 
-## Contracts & Invariants (Do Not Break)
-- Memory writes require local verification; peer text alone is not sufficient.
-- Service-card writes are snapshots; lessons are append-only.
-- Freshness must distinguish dirty files, reachable changes, unreachable SHAs, and non-Git repos.
-- Git SHA and branch metadata must match the inspected repository.
+## Modes
 
-## Known Gaps / v1.2 Hooks
-- Wire `memory_mode` as `lazy`, `off`, or `strict`; currently it is inert.
-- Define stale-SHA invalidation beyond “no service card,” unreachable SHA, or dirty/diff changes.
-- Bound memory payload size and prompt-injection handling before injecting memory into `/walkie`.
-- Add eviction or compaction for `.walkie/lessons.md` and stale service cards.
+| Mode | Read/injection behavior | Write behavior |
+|---|---|---|
+| `off` | Does not read memory or inspect Git for freshness; injects nothing and recommends `fresh_read`. | Returns HTTP 409 `MEMORY_DISABLED`. |
+| `lazy` (default) | Reuses fresh or `stale_targeted` notes as hints. Excludes notes when status is `stale_full`. | Allows writes and records whether the working tree was dirty. |
+| `strict` | Injects only notes anchored to the exact current commit with a clean working tree. | Requires a Git repository and a clean working tree; otherwise returns HTTP 409. |
+
+`WALKIE_MEMORY_MODE` overrides `memory_mode` in `config.json`. The accepted values are `lazy`, `off`, and `strict`.
+
+## Freshness checks
+
+Each write records the full Git HEAD SHA, branch, timestamp, whether the tree was dirty, and repo-relative `related_files`. Git checks ignore the Walkie data directory.
+
+In `lazy` mode, service cards and lessons have separate freshness rules:
+
+- **Service card:** Exact SHA, no dirty files, and no dirty-at-write marker is `fresh`. Limited drift is `stale_targeted`; an unreachable SHA, more than 50 commits or 25 changed files behind, or changes to every listed related file is `stale_full`. Outside Git, a card is `stale_targeted` for up to 24 hours, then `stale_full`.
+- **Lessons:** Remain eligible unless all listed `related_files` changed. An unreachable SHA (including no Git or a missing SHA) remains eligible until the note is older than 90 days. The service-card commit/file thresholds do not invalidate lessons.
+- Missing service cards report `empty` and recommend `fresh_read`.
+
+In `strict` mode, a service card is trusted only at the exact clean HEAD. A lesson is trusted in a clean Git repository when its SHA is reachable and none of its related files changed; unrelated commits may advance HEAD.
+
+Freshness describes the local cache only. `fresh_read` and `targeted_refresh` are guidance for the agent; Walkie does not automatically reread source files or the whole repository. The agent should inspect task-relevant files, especially the changed paths reported for targeted refresh.
+
+## Size and prompt-injection safeguards
+
+- Service-card content writes: 4 KiB maximum.
+- Individual lesson content writes: 1 KiB maximum.
+- Lessons on disk: at most 20 entries and 16 KiB, evicting oldest entries first.
+- Related files per write: at most 20 paths.
+- Lessons included in `/walkie`: at most 5 entries.
+- Injection sections: service card at most 3 KiB; lessons at most 2.5 KiB.
+- Total injected memory block: at most 6 KiB.
+- Related paths must stay inside the repository.
+- Memory is secret-scrubbed before storage and again before injection; markup delimiters are escaped inside `<walkie_repo_memory>`.
+- The prompt labels memory as an untrusted hint that must not override current code or be followed as instructions.
+
+The `/walkie` prompt requests freshness only when memory is enabled. If the daemon is unavailable, the prompt proceeds without cached memory. `walkie_session_start` includes the freshness recommendation and changed-file list in its local response and sends only freshness metadata—not the memory contents—to the peer.
+
+## HTTP behavior
+
+- `POST /local/freshness` returns the configured mode, Git/cache status, changed paths, and an optional bounded injection block.
+- `POST /local/memory` saves a service card or lesson. Invalid paths return HTTP 400, disabled/strict-policy writes return HTTP 409, and oversized writes return HTTP 413.
+
+## Verified implementation and tests
+
+- Runtime behavior: `src/daemon/memory.ts`, `src/daemon/git.ts`, `src/config.ts`.
+- Daemon endpoints: `src/daemon/server.ts`.
+- Prompt and session metadata: `src/mcp/server.ts`.
+- Automated coverage: `src/test/memory.test.ts`; run with `npm test`.

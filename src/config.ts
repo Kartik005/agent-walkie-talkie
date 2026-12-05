@@ -5,9 +5,11 @@ import { DEFAULT_MAX_TURNS, DialsSchema, type Dials } from "./protocol/schema.js
 export interface WalkieConfig {
   port: number;
   maxTurns: number;
-  memoryMode: "lazy" | "off" | "strict";
+  memoryMode: MemoryMode;
   defaultDials: Dials;
 }
+
+export type MemoryMode = "lazy" | "off" | "strict";
 
 export interface LoadConfigOptions {
   repoRoot: string;
@@ -35,6 +37,13 @@ function integerInRange(value: unknown, name: string, min: number, max: number):
 export function resolveDataDir(repoRoot: string, dataDir?: string): string {
   const effective = dataDir?.trim() || ".walkie";
   return path.isAbsolute(effective) ? path.resolve(effective) : path.resolve(repoRoot, effective);
+}
+
+function parseMemoryMode(value: unknown, name: string): MemoryMode {
+  if (value !== "lazy" && value !== "off" && value !== "strict") {
+    throw new Error(`Invalid ${name}: expected "lazy", "off", or "strict"`);
+  }
+  return value;
 }
 
 export function loadConfig(options: LoadConfigOptions): WalkieConfig {
@@ -72,11 +81,10 @@ export function loadConfig(options: LoadConfigOptions): WalkieConfig {
 
   let memoryMode = CODE_DEFAULTS.memoryMode;
   if (file.memory_mode !== undefined) {
-    if (file.memory_mode !== "lazy" && file.memory_mode !== "off" && file.memory_mode !== "strict") {
-      throw new Error(`Invalid memory_mode: expected "lazy", "off", or "strict"`);
-    }
-    memoryMode = file.memory_mode;
+    memoryMode = parseMemoryMode(file.memory_mode, "memory_mode");
   }
+  const envMemoryMode = process.env.WALKIE_MEMORY_MODE?.trim();
+  if (envMemoryMode) memoryMode = parseMemoryMode(envMemoryMode, "WALKIE_MEMORY_MODE");
 
   let defaultDials = CODE_DEFAULTS.defaultDials;
   if (file.default_dials !== undefined) {
