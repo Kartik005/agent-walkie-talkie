@@ -9,7 +9,7 @@ import { runClaudeHook } from "./adapters/hook.js";
 import { runBrief } from "./brief.js";
 import { startMcpServer } from "./mcp/server.js";
 import { findFreePort, findLiveDaemonForRepo, probeDaemonHealth, unregisterLocalPeer } from "./daemon/registry.js";
-import { localAuthHeaders, readLocalSecret } from "./daemon/auth.js";
+import { localAuthHeaders, readLocalSecret, validatePublicUrl } from "./daemon/auth.js";
 import { isLoopbackUrl, startDaemon, type DaemonHandle } from "./daemon/server.js";
 import { startAutoTunnel, type TunnelHandle } from "./daemon/tunnel.js";
 import { DEFAULT_MAX_TURNS } from "./protocol/schema.js";
@@ -186,6 +186,9 @@ async function main() {
   };
 
   if (command === "host") {
+    const publicUrlFlag = flags["public-url"]?.trim()
+      ? validatePublicUrl(flags["public-url"])
+      : undefined;
     const dataDir = effectiveDataDir;
     await stopExistingRepoDaemon(repoRoot, dataDir);
     const configuredPort =
@@ -204,7 +207,7 @@ async function main() {
     const daemon = startDaemon({
       port,
       dataDir,
-      publicUrl: flags["public-url"],
+      publicUrl: publicUrlFlag,
       token,
       repoRoot,
       service,
@@ -247,6 +250,9 @@ async function main() {
       process.exit(1);
     }
 
+    const ownPublicUrlFlag = flags["public-url"]?.trim()
+      ? validatePublicUrl(flags["public-url"])
+      : undefined;
     const dataDir = effectiveDataDir;
     await stopExistingRepoDaemon(repoRoot, dataDir);
     const configuredPort =
@@ -265,7 +271,7 @@ async function main() {
     const daemon = startDaemon({
       port,
       dataDir,
-      publicUrl: flags["public-url"],
+      publicUrl: ownPublicUrlFlag,
       token: localToken,
       repoRoot,
       service,
@@ -331,7 +337,9 @@ async function main() {
     const port = flags.port !== undefined || envPort() !== undefined
       ? configuredPort
       : await findFreePort(configuredPort);
-    const publicUrl = flags["public-url"]?.trim() || undefined;
+    const publicUrl = flags["public-url"]?.trim()
+      ? validatePublicUrl(flags["public-url"])
+      : undefined;
     let token = flags.token?.trim() || undefined;
 
     if (publicUrl && (!token || token.length === 0)) {
@@ -391,6 +399,7 @@ async function main() {
       redirect: "error",
     });
     console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
@@ -542,7 +551,11 @@ async function main() {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error("Invalid port: expected integer from 1 to 65535");
     }
-    await runClaudeHook(port, flags.port === undefined ? effectiveDataDir : undefined);
+    const waitSec = flags["wait-sec"] !== undefined ? Number(flags["wait-sec"]) : undefined;
+    await runClaudeHook(port, {
+      dataDir: flags.port === undefined || flags["data-dir"] !== undefined ? effectiveDataDir : undefined,
+      waitSec,
+    });
     return;
   }
 
@@ -610,6 +623,7 @@ async function main() {
       body: JSON.stringify(payload),
     });
     console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
@@ -623,6 +637,7 @@ async function main() {
       redirect: "error",
     });
     console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
@@ -633,6 +648,7 @@ async function main() {
       redirect: "error",
     });
     console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
@@ -648,6 +664,7 @@ async function main() {
       body: JSON.stringify({ message_id: flags.id }),
     });
     console.log(await res.text());
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 

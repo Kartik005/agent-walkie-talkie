@@ -1,17 +1,13 @@
-# Slice 2 Kickoff Handoff (`feat/v1.3`)
+# Slice 2 Complete -> `0.3.0` Launch Handoff (`feat/v1.3`)
 
 ## Current State
-- Slice 1 (`405647b`) shipped zero-token `walkie watch` + `/local/events`, locked same-repo registry, `UNREAD` preservation, `500` retryability + `last_error`, 50-item `dirty_files` cap, portable `init`, and Antigravity support (32/32 tests pass).
-- This handoff adds the `docs/kt/` CTO pack and `walkie brief` CLI bundler so CTO context transfers cleanly without browser automation.
+- **Slice 1 + Slice 2 complete** on `feat/v1.3`: zero-token `walkie watch`, locked same-repo registry, `walkie brief`, WT-06 scrubber hardening, WT-11 dial removal, WT-01 local-secret + HTTP hardening, WT-02 pinned callbacks + `redirect: "error"`, WT-03 `<untrusted_peer_message>` fencing, hallucinated `thread_id` 404 checks, and Claude `Stop`-hook auto-continuation.
+- **Test Status:** `npm test` passes **51/51** across 7 suites (`v1.2`, `v1.3`, `memory`, `brief`, `scrubber`, `security`, `stop-hook`), plus root `SECURITY.md`.
 
-## Open CTO Decisions Needed for Slice 2
-1. **WT-01 control-plane hardening:** Ship local-secret + `Origin`/`Host`/`Content-Type` header checks first, or move `/local/*` directly onto a UDS (`0600`) / Windows named pipe while keeping TCP solely for token-gated `/handshake` + `/message`?
-2. **WT-11 dials:** Delete the 4 unused 1–10 dial sliders completely, or replace them with a single daemon-enforced local policy config?
-3. **Stop-hook continuation:** Enable blocking `Stop` hook waits (`120–300s` with `stop_hook_active` guard) in Slice 2 for Claude Code + Copilot parity, or defer Copilot parity if hook events differ?
+## Immediate Next Sequence (Pre-`0.3.0`)
+1. Run a live **Hydrogen ↔ Copilot** debugging session on the hardened `feat/v1.3` build and capture sanitized session logs/behavior.
+2. Execute one dedicated documentation pass on `README.md`, `ARCHITECTURE.md`, and `docs/kt/00-BASE.md`..`02-STATE.md` grounded in the live session and verified `SECURITY.md`.
+3. Tag & publish `agent-walkie-talkie@0.3.0` on npm.
 
-## Next Target Files (Slice 2)
-- `src/daemon/server.ts` — WT-01 auth/UDS/header checks, WT-02 allowlist/`tokenResolver`, WT-03 fencing.
-- `src/daemon/store.ts` — WT-02 `callback_url` binding + `redirect: "error"`.
-- `src/protocol/scrubber.ts` — WT-06 `\b` `.env` keys, last-`@` URI password, `\n` guard, dead `RULES[1]` fix.
-- `src/mcp/server.ts` & `src/adapters/hook.ts` — WT-03 fencing (`walkie_status`, `live_arm collect`), Stop-hook blocking + timeout.
-- `src/protocol/schema.ts` & `src/config.ts` — WT-11 dial removal/policy decision.
+## Deferred to `0.4.0`
+- Single-use join tokens (`WT-24`), exact-payload human approval (`WT-21`/`WT-27`), receive-side turn/thread budgets (`WT-28`), `LIVE_ARM` `log_path` allowlists (`WT-31`), and E2E/relay transport (`WT-50`).

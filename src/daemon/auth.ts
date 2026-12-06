@@ -22,6 +22,25 @@ export function hasValidRemoteAuth(sessionToken: string | undefined, headerToken
   return safeTokenMatch(sessionToken, headerToken);
 }
 
+export function validatePublicUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid --public-url: "${rawUrl}" is not a valid URL.`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (parsed.protocol === "https:") {
+    return trimmed;
+  }
+  if (parsed.protocol === "http:" && isLoopback) {
+    return trimmed;
+  }
+  throw new Error("Invalid --public-url: non-loopback public URLs must use https://.");
+}
+
 export function isLocalClient(req: http.IncomingMessage): boolean {
   if (
     req.headers["x-forwarded-for"] ||

@@ -123,6 +123,7 @@ export function runInit(opts: InitOptions): void {
     mkdirSync(claudeDir, { recursive: true });
     const settingsPath = path.join(claudeDir, "settings.json");
     const hookEntry = [{ hooks: [{ type: "command", command: hookCmd, timeout: 5 }] }];
+    const stopHookEntry = [{ hooks: [{ type: "command", command: hookCmd, timeout: 210 }] }];
 
     if (!existsSync(settingsPath)) {
       writeFileSync(
@@ -132,7 +133,7 @@ export function runInit(opts: InitOptions): void {
             hooks: {
               SessionStart: hookEntry,
               UserPromptSubmit: hookEntry,
-              Stop: hookEntry,
+              Stop: stopHookEntry,
             },
           },
           null,

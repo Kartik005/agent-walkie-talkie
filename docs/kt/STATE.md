@@ -1,23 +1,22 @@
-# Project State (`v1.2.0` + `feat/v1.3` Slice 1)
+# Project State (`feat/v1.3` — Slice 1 + Slice 2 Complete)
 
-- **Branch / Base:** `feat/v1.3` (`405647b`, Slice 1 committed) on top of `v1.2.0` (`e8ec100`).
-- **Verified Tests:** `npm test` passes **32/32** (`v1.2.test.js`, `v1.3.test.js`, `memory.test.js`) with `WALKIE_REGISTRY_DIR` test isolation.
-- **Note:** Only `STATE.md`, `DECISIONS.md`, `MAP.md`, `HANDOFF.md` reflect current `feat/v1.3`; older `docs/kt/00-BASE.md`..`02-STATE.md` predate `v1.3`.
+- **Branch / Base:** `feat/v1.3` (Slice 1 `405647b`, CTO pack `206a9f5`, Pass 2A `e0299a5`, Pass 2B + 2C complete) on top of `v1.2.0` (`e8ec100`).
+- **Verified Tests:** `npm test` passes **51/51** across 7 suites (`v1.2`, `v1.3`, `memory`, `brief`, `scrubber`, `security`, `stop-hook`) using `WALKIE_REGISTRY_DIR` test isolation.
+- **Note:** Only `STATE.md`, `DECISIONS.md`, `MAP.md`, `HANDOFF.md`, and root `SECURITY.md` reflect current `feat/v1.3`; `README.md`, `ARCHITECTURE.md`, and `00-BASE.md`..`02-STATE.md` await the dedicated doc pass.
 
-## Shipped in Slice 1 (`405647b`)
-- **Zero-token wait:** Persistent per-thread `seq`, `GET /local/events`, and `walkie watch --thread <id>` (`next_action`: `wait`, `stop_resolved`, `stop_needs_human`, `peer_offline`; exits `1` on `FAILED` delivery or offline daemon).
-- **Bounded events & polling:** `thread-events/<id>.json` capped at 200 events (`store.ts`); `walkie_inbox` emits `polling_budget_hint` after 2 consecutive empty polls per thread and resets on arrival.
-- **Same-repo & registry locking:** Daemons keyed by `(repo_root, data_dir)`; `local-peers.json` guarded by `{pid, token}` lockfile with Windows `EPERM`/`EBUSY` retries and `WALKIE_REGISTRY_DIR` override.
-- **Routing & delivery visibility:** Cross-list duplicate `peer_name` disambiguation (`name@host`) + HTTP `409` on ambiguous `/local/send`; `queueOutgoing` marks only `CLAIMED` as `ANSWERED` (preserving `UNREAD`); unexpected receiver errors return `500` (retryable); `last_error` surfaced in `outbox_delivery`.
-- **Payload & adapters:** `dirty_files` capped at 50 + `... (+N more)`; `init.ts` uses `walkie` on `PATH` with no absolute paths and adds `--agent antigravity`; `hook.ts` strips peer `summary`/`topic`/`agent_id`; MCP defaults `model` via `getClientVersion()`.
+## Shipped in Slice 1 (`405647b`, `206a9f5`)
+- **Zero-token wait & registry locking:** Per-thread monotonic `seq`, `GET /local/events`, `walkie watch --thread <id>`, 200-event retention cap, 2-empty-poll `polling_budget_hint`, `{pid, token}` lockfile (`registry.ts`) keyed by `(repo_root, data_dir)`.
+- **Routing, visibility & CTO brief:** Duplicate `peer_name` disambiguation (`name@host`) + `409`, `UNREAD` preservation, `500` retryability + `last_error`, 50-item `dirty_files` cap, portable `walkie init` (Claude/Copilot/Antigravity), `walkie brief`.
 
-## Open Slice 2 Queue (P0 / P1)
-- **WT-01 (P0):** Loopback control plane (`server.ts:61-107`) lacks local secret, `Origin`, `Host`, and `Content-Type` checks (or UDS/named-pipe split for `/local/*`).
-- **WT-02 (P0):** Inbound `callback_url` rebinds `thread.peer_url` (`store.ts:295-297`); `tokenResolver` attaches own `sessionToken` to unknown URLs (`server.ts:162`); `fetch` follows redirects.
-- **WT-03 (P1):** Unfenced peer text in `walkie_status`, `/local/send` 404 errors, and `walkie_live_arm collect`.
-- **WT-06 (P1):** Scrubber `\b` misses `DB_PASSWORD=`/`JWT_SECRET=`, URI rule leaks `@` passwords, empty `key=\nnext=val` crosses `\n`, `RULES[1]` `isAlreadyRedacted` is dead code.
-- **WT-11 (P1):** Delete or daemon-enforce unused session dials (`disclosure`, `trust`, `autonomy`, `instrumentation`).
-- **Stop-hook continuation:** Make Claude `Stop` hook block/wait (`stop_hook_active` guard) and align Copilot hook events.
+## Shipped in Slice 2 (Pass 2A / 2B / 2C)
+- **WT-01 Control & Remote Auth (`auth.ts`, `server.ts`):** `<dataDir>/local-secret` (`0600` POSIX) + `crypto.timingSafeEqual`; loopback-only, proxy-header, `Host`, `Origin`/`Referer`, and JSON `Content-Type` enforcement; `publicUrl` requires `X-Walkie-Token` even over loopback, rejects non-`https://` (unless loopback), and blocks `x-forwarded-proto: http`.
+- **WT-02 Pinning & SSRF (`store.ts`, `server.ts`):** `thread.peer_url` bound once on handshake/creation (conflicting `callback_url` ignored); `sessionToken` fallback dropped from `tokenResolver`; `redirect: "error"` on all outbound `fetch` calls.
+- **WT-03 Fencing (`mcp/server.ts`, `hook.ts`):** `<untrusted_peer_message>` fencing across `walkie_status`, `walkie_inbox`, `walkie_live_arm collect` (nested tags escaped); hallucinated `thread_id` returns `404` across send/inbox/watch; count-only hooks and safe 404/409 errors.
+- **WT-06 & WT-11 (`scrubber.ts`, `schema.ts`, `config.ts`):** Prefixed `.env` keys, horizontal separator guard, quoted space values, last-`@` URIs, `github_pat_`, live `isAlreadyRedacted`; removed all 4 advisory 1–10 dials.
+- **Claude `Stop` Continuation (`hook.ts`, `init.ts`):** `.claude/settings.json` `Stop` timeout `210`s; zero-latency fast exit when offline or no active threads; `/local/events` wait up to `180`s; `<dataDir>/stop-hook-state.json` `stop_hook_active` loop guard; root `SECURITY.md`.
 
-## Deferred to v1.4
-- Single-use join tokens (`WT-24`), exact-payload human approval (`WT-21`/`WT-27`), receive-side turn/thread budgets (`WT-28`), `peer_id`-bound resolve (`WT-29`), `audit.ts` v2 + transcript export (`WT-53`), BYO/E2E relay transport (`WT-50`), `LIVE_ARM` `traceparent` + allowlisted `log_path` (`WT-31`).
+## Immediate Next Step
+- Live **Hydrogen ↔ Copilot** session capture -> dedicated `README.md` / `ARCHITECTURE.md` / `00-BASE`..`02-STATE` doc pass -> publish `0.3.0` on npm.
+
+## Deferred to `0.4.0` / `v1.4`
+- Single-use join tokens (`WT-24`), exact-payload human approval (`WT-21`/`WT-27`), receive-side turn/thread budgets (`WT-28`), `peer_id`-bound resolve (`WT-29`), `LIVE_ARM` `log_path` allowlists (`WT-31`), E2E/relay transport (`WT-50`), `audit.ts` v2 (`WT-53`).

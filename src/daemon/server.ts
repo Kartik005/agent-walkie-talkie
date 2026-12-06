@@ -7,6 +7,7 @@ import {
   hasValidRemoteAuth,
   isLocalClient,
   validateLocalControl,
+  validatePublicUrl,
 } from "./auth.js";
 import { LiveLogWatcher } from "./live.js";
 import { checkFreshness, MemoryError, updateMemory } from "./memory.js";
@@ -129,7 +130,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
   const bindHost = opts.host ?? "127.0.0.1";
 
   let sessionToken = opts.token?.trim() || undefined;
-  let publicUrl = opts.publicUrl ? normalizeUrl(opts.publicUrl) : undefined;
+  let publicUrl = opts.publicUrl?.trim() ? validatePublicUrl(opts.publicUrl) : undefined;
   const getCallbackUrl = () => publicUrl ?? `http://127.0.0.1:${opts.port}`;
 
   const registerPeer = (peer: { url: string; token?: string; label?: string }) => {
@@ -313,7 +314,11 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       // 2a. Agent-safe status summary (logical peer names only; zero tokens or remote URLs)
       if (req.method === "GET" && url.pathname === "/local/status") {
         const allPeers = await listAvailablePeers();
-        const threads = store.listThreads().map(({ peer_url: _omit, ...rest }) => rest);
+        const connectedUrls = new Set(allPeers.map((peer) => normalizeUrl(peer.url)));
+        const threads = store.listThreads().map(({ peer_url, ...rest }) => ({
+          ...rest,
+          peer_online: peer_url ? connectedUrls.has(normalizeUrl(peer_url)) : false,
+        }));
         return sendJson(res, 200, {
           ok: true,
           service: serviceName,
@@ -658,6 +663,18 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           ? Math.max(0, Math.min(MAX_WAIT_SEC, Math.floor(rawWait)))
           : 0;
 
+        if (threadId && !store.getThread(threadId)) {
+          return sendJson(res, 404, {
+            error: `Unknown thread_id "${threadId}". Do not invent thread IDs.`,
+            active_threads: store.listThreads().map((t) => ({
+              thread_id: t.thread_id,
+              status: t.status,
+              turn: t.turn,
+              max_turns: t.max_turns,
+            })),
+          });
+        }
+
         let messages = store.readInbox({ status: statusParam, threadId, limit });
         let timedOut = false;
 
@@ -848,7 +865,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     service: serviceName,
     localSecret,
     setPublicUrl: (nextUrl: string) => {
-      publicUrl = normalizeUrl(nextUrl);
+      publicUrl = validatePublicUrl(nextUrl);
     },
     registerPeer,
     close: () =>

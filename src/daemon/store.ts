@@ -56,6 +56,7 @@ export interface ThreadRecord {
   max_turns: number;
   status: ThreadStatus;
   proposed_by?: string;
+  last_direction?: "IN" | "OUT";
   seq?: number;
   updated_at: string;
 }
@@ -188,7 +189,11 @@ export class WalkieStore {
       .filter((f) => f.endsWith(".json"))
       .map((f) => this.readJson<ThreadRecord>(path.join(this.threadsDir, f)))
       .filter((t): t is ThreadRecord => t !== null)
-      .map((t) => ({ ...t, unread_count: unreadByThread.get(t.thread_id) ?? 0 }))
+      .map((t) => ({
+        ...t,
+        last_direction: t.last_direction ?? this.getThreadHistory(t.thread_id, 1).at(-1)?.direction,
+        unread_count: unreadByThread.get(t.thread_id) ?? 0,
+      }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
 
@@ -297,6 +302,7 @@ export class WalkieStore {
       updated_at: new Date().toISOString(),
     };
     this.applyIntentToThread(thread, envelope);
+    thread.last_direction = "IN";
     this.saveThread(thread);
     const messageEvent = this.appendThreadEvent(envelope.thread_id, {
       kind: "message",
@@ -418,6 +424,7 @@ export class WalkieStore {
     this.writeJson(file, record);
 
     this.applyIntentToThread(thread, envelope);
+    thread.last_direction = "OUT";
     this.saveThread(thread);
     this.markThreadAnswered(envelope.thread_id);
     const event = this.appendThreadEvent(envelope.thread_id, {
