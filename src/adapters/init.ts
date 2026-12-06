@@ -12,25 +12,20 @@ import { DEFAULT_MAX_TURNS } from "../protocol/schema.js";
 
 export interface InitOptions {
   targetDir: string;
-  agent: "copilot" | "claude" | "all";
+  agent: "copilot" | "claude" | "antigravity" | "all";
   port: number;
   developer: string;
   service: string;
 }
 
-function toPosixPath(p: string): string {
-  return p.replace(/\\/g, "/");
-}
-
 function resolvePackagePaths() {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const distCli = path.resolve(here, "../cli.js");
   const skillCandidates = [
     path.resolve(here, "SKILL.md"), // dist/adapters/SKILL.md (packaged)
     path.resolve(here, "../../src/adapters/SKILL.md"), // local dev build
   ];
   const skillSrc = skillCandidates.find((p) => existsSync(p)) ?? null;
-  return { distCli, skillSrc };
+  return { skillSrc };
 }
 
 function ensureGitignore(targetDir: string): string {
@@ -54,9 +49,7 @@ function ensureGitignore(targetDir: string): string {
 
 export function runInit(opts: InitOptions): void {
   const { targetDir, agent, port, developer, service } = opts;
-  const { distCli, skillSrc } = resolvePackagePaths();
-  const cliPosix = toPosixPath(distCli);
-  const targetPosix = toPosixPath(targetDir);
+  const { skillSrc } = resolvePackagePaths();
   const log: string[] = [];
 
   // 1. .walkie/config.json (no static peers map — peer bindings stay runtime-only)
@@ -89,7 +82,7 @@ export function runInit(opts: InitOptions): void {
   log.push(ensureGitignore(targetDir));
 
   // Hooks omit --port so `walkie hook` dynamically resolves the active daemon for this repo
-  const hookCmd = `node "${cliPosix}" hook --repo-root "${targetPosix}"`;
+  const hookCmd = "walkie hook";
 
   // 3. Copilot workspace setup (.github/hooks/walkie.json + skill)
   if (agent === "copilot" || agent === "all") {
@@ -161,16 +154,44 @@ export function runInit(opts: InitOptions): void {
     }
   }
 
+  // 4b. Antigravity workspace setup (.agents/hooks.json + skill)
+  if (agent === "antigravity" || agent === "all") {
+    const agentsDir = path.join(targetDir, ".agents");
+    mkdirSync(agentsDir, { recursive: true });
+    const agyHooksPath = path.join(agentsDir, "hooks.json");
+    const agyHookEntry = [{ type: "command", command: hookCmd, timeout: 5 }];
+    let existingHooks: Record<string, unknown> = {};
+    if (existsSync(agyHooksPath)) {
+      try {
+        existingHooks = JSON.parse(readFileSync(agyHooksPath, "utf8")) as Record<string, unknown>;
+      } catch {
+        existingHooks = {};
+      }
+    }
+    existingHooks.walkie = {
+      SessionStart: agyHookEntry,
+      PreInvocation: agyHookEntry,
+    };
+    writeFileSync(agyHooksPath, JSON.stringify(existingHooks, null, 2) + "\n", "utf8");
+    log.push("updated .agents/hooks.json");
+
+    if (skillSrc) {
+      const skillDestDir = path.join(agentsDir, "skills", "agent-walkie");
+      mkdirSync(skillDestDir, { recursive: true });
+      copyFileSync(skillSrc, path.join(skillDestDir, "SKILL.md"));
+      log.push("copied .agents/skills/agent-walkie/SKILL.md");
+    }
+  }
+
   // 5. Workspace .mcp.json (create only if absent; auto-spawns & auto-discovers daemon per repo)
   const mcpPath = path.join(targetDir, ".mcp.json");
   const mcpConfig = {
     mcpServers: {
       walkie: {
         type: "stdio",
-        command: "node",
-        args: [cliPosix, "mcp"],
+        command: "walkie",
+        args: ["mcp"],
         env: {
-          WALKIE_REPO_PATH: targetDir,
           WALKIE_DEV: developer,
           WALKIE_SERVICE: service,
         },
@@ -191,7 +212,7 @@ export function runInit(opts: InitOptions): void {
 1. Localhost (2 repos / git worktrees):
      No terminal command needed — open both repos in your editor and run /walkie.
 2. Remote colleague (Google Meet):
-     Host runs:   node "${cliPosix}" host
+     Host runs:   walkie host
      Joiner runs: <paste the single \`walkie join ...\` line from Host>
      Both run:    /walkie in Claude Code or Copilot Chat.`);
 }

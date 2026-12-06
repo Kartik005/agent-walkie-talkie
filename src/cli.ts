@@ -53,8 +53,8 @@ function waitUntilListening(server: http.Server): Promise<void> {
   });
 }
 
-async function stopExistingRepoDaemon(repoRoot: string): Promise<void> {
-  const existing = await findLiveDaemonForRepo(repoRoot);
+async function stopExistingRepoDaemon(repoRoot: string, dataDir: string): Promise<void> {
+  const existing = await findLiveDaemonForRepo(repoRoot, dataDir);
   if (!existing) return;
   try {
     await fetch(`http://127.0.0.1:${existing.entry.port}/_shutdown`, {
@@ -163,13 +163,13 @@ async function main() {
     }
     const env = envPort();
     if (env !== undefined) return env;
-    const live = await findLiveDaemonForRepo(repoRoot);
+    const live = await findLiveDaemonForRepo(repoRoot, effectiveDataDir);
     return live?.entry.port ?? config.port;
   };
 
   if (command === "host") {
     const dataDir = effectiveDataDir;
-    await stopExistingRepoDaemon(repoRoot);
+    await stopExistingRepoDaemon(repoRoot, dataDir);
     const configuredPort =
       flags.port !== undefined
         ? Number(flags.port)
@@ -230,7 +230,7 @@ async function main() {
     }
 
     const dataDir = effectiveDataDir;
-    await stopExistingRepoDaemon(repoRoot);
+    await stopExistingRepoDaemon(repoRoot, dataDir);
     const configuredPort =
       flags.port !== undefined
         ? Number(flags.port)
@@ -371,8 +371,132 @@ async function main() {
 
   if (command === "status") {
     const port = await resolveLocalPort();
-    const res = await fetch(`http://127.0.0.1:${port}/local/status`);
-    console.log(await res.text());
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/local/status`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!res.ok) {
+        console.log("Walkie daemon is offline.");
+        return;
+      }
+      console.log(await res.text());
+    } catch {
+      console.log("Walkie daemon is offline.");
+    }
+    return;
+  }
+
+  if (command === "watch") {
+    const threadId = flags.thread;
+    if (!threadId) {
+      console.error("Usage: walkie watch --thread <id> [--since <seq>] [--timeout 300] [--port <p>]");
+      process.exitCode = 1;
+      return;
+    }
+    const totalTimeout = Number(flags.timeout ?? "300");
+    const suppliedSince = flags.since === undefined ? undefined : Number(flags.since);
+    if (
+      !Number.isInteger(totalTimeout) ||
+      totalTimeout < 1 ||
+      totalTimeout > 86_400 ||
+      (suppliedSince !== undefined && (!Number.isSafeInteger(suppliedSince) || suppliedSince < 0))
+    ) {
+      console.error("Invalid --timeout or --since value.");
+      process.exitCode = 1;
+      return;
+    }
+
+    const port = await resolveLocalPort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    let sinceSeq = suppliedSince;
+    if (sinceSeq === undefined) {
+      try {
+        const statusRes = await fetch(`${baseUrl}/local/status`, {
+          signal: AbortSignal.timeout(1500),
+        });
+        if (!statusRes.ok) throw new Error("status request failed");
+        const status = await statusRes.json() as {
+          active_threads?: Array<{ thread_id: string; seq?: number }>;
+        };
+        const thread = status.active_threads?.find((item) => item.thread_id === threadId);
+        if (!thread) {
+          console.error(`Unknown thread "${threadId}".`);
+          process.exitCode = 1;
+          return;
+        }
+        sinceSeq = thread.seq ?? 0;
+      } catch {
+        console.log("Walkie daemon is offline.");
+        process.exitCode = 1;
+        return;
+      }
+    }
+
+    const deadline = Date.now() + totalTimeout * 1000;
+    while (Date.now() < deadline) {
+      const remainingSec = Math.ceil((deadline - Date.now()) / 1000);
+      const timeoutSec = Math.min(60, Math.max(1, remainingSec));
+      const query = new URLSearchParams({
+        thread_id: threadId,
+        since_seq: String(sinceSeq),
+        timeout_sec: String(timeoutSec),
+      });
+      try {
+        const res = await fetch(`${baseUrl}/local/events?${query}`, {
+          signal: AbortSignal.timeout((timeoutSec + 5) * 1000),
+        });
+        if (!res.ok) {
+          console.error(await res.text());
+          process.exitCode = 1;
+          return;
+        }
+        const result = await res.json() as {
+          events: Array<{
+            seq: number;
+            kind: string;
+            direction?: string;
+            delivery_status?: string;
+            last_error?: string;
+          }>;
+          outbox_delivery?: Array<{
+            status: string;
+            last_error?: string | null;
+          }>;
+          latest_seq: number;
+          thread_status: string;
+          next_action: string;
+        };
+        sinceSeq = result.latest_seq;
+        const failedEvent = result.events.find(
+          (event) => event.delivery_status === "FAILED",
+        );
+        const failedState = result.outbox_delivery?.find((delivery) => delivery.status === "FAILED");
+        if (failedEvent || failedState) {
+          console.error(
+            `Walkie delivery failed: ${failedEvent?.last_error ?? failedState?.last_error ?? "Unknown delivery error"}`,
+          );
+          process.exitCode = 1;
+          return;
+        }
+        const peerMessage = result.events.some(
+          (event) => event.kind === "message" && event.direction === "IN",
+        );
+        if (
+          peerMessage ||
+          result.next_action === "stop_resolved" ||
+          result.next_action === "stop_needs_human" ||
+          result.next_action === "peer_offline"
+        ) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+      } catch {
+        console.log("Walkie daemon is offline.");
+        process.exitCode = 1;
+        return;
+      }
+    }
+    console.log(JSON.stringify({ thread_id: threadId, timed_out: true, latest_seq: sinceSeq }));
     return;
   }
 
@@ -382,15 +506,23 @@ async function main() {
   }
 
   if (command === "hook") {
-    const port = await resolveLocalPort();
+    const port = flags.port === undefined ? await resolveLocalPort() : Number(flags.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("Invalid port: expected integer from 1 to 65535");
+    }
     await runClaudeHook(port);
     return;
   }
 
   if (command === "init") {
     const agentArg = flags.agent ?? "all";
-    if (agentArg !== "copilot" && agentArg !== "claude" && agentArg !== "all") {
-      console.error("--agent must be 'copilot', 'claude', or 'all'");
+    if (
+      agentArg !== "copilot" &&
+      agentArg !== "claude" &&
+      agentArg !== "antigravity" &&
+      agentArg !== "all"
+    ) {
+      console.error("--agent must be 'copilot', 'claude', 'antigravity', or 'all'");
       process.exit(1);
     }
     const targetDir = path.resolve(flags.dir ?? process.cwd());
@@ -478,8 +610,9 @@ async function main() {
   walkie host    [--port <p>] [--public-url https://...] [--token <secret>] [--service <svc>]
   walkie join    <peer_url> --token <secret> [--public-url https://...] [--port <p>] [--service <svc>]
   walkie status  [--port <p>]
+  walkie watch   --thread <id> [--since <seq>] [--timeout 300] [--port <p>]
   walkie peers   [--port <p>]
-  walkie init    [--dir <path>] [--agent copilot|claude|all] [--port 6789] [--dev <name>] [--service <svc>]
+  walkie init    [--dir <path>] [--agent copilot|claude|antigravity|all] [--port 6789] [--dev <name>] [--service <svc>]
   walkie daemon  [--port <p>] [--data-dir .walkie] [--public-url https://...] [--token <secret>]
   walkie connect <peer_url> [--token <secret>] [--label <name>]
   walkie mcp

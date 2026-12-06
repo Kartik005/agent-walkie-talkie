@@ -85,7 +85,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
         const raw = Buffer.concat(chunks).toString("utf8");
         resolve(raw ? JSON.parse(raw) : {});
       } catch {
-        reject(new Error("Invalid JSON body"));
+        reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 }));
       }
     });
 
@@ -163,6 +163,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       return undefined;
     },
   });
+  store.onThreadEvent((threadId, event) => inboxEvents.emit("thread-event", threadId, event));
   store.startOutboxWorker();
 
   async function listAvailablePeers() {
@@ -184,7 +185,23 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       }))
       .filter((p) => !seenUrls.has(p.url));
 
-    return [...remote, ...siblings];
+    const peers = [...remote, ...siblings];
+    const nameCounts = new Map<string, number>();
+    for (const peer of peers) {
+      const key = peer.peer_name.toLowerCase();
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
+    return peers.map((peer) => {
+      const originalPeerName = peer.peer_name;
+      return {
+        ...peer,
+        original_peer_name: originalPeerName,
+        peer_name:
+          (nameCounts.get(originalPeerName.toLowerCase()) ?? 0) > 1
+            ? `${originalPeerName}@${new URL(peer.url).host}`
+            : originalPeerName,
+      };
+    });
   }
 
   const server = http.createServer(async (req, res) => {
@@ -301,6 +318,15 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           })),
           pending_inbox: store.peekPendingSummary(),
           active_threads: threads,
+          outbox_delivery: store.listOutbox()
+            .filter((item) => item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED")
+            .map(({ envelope, status, attempts, last_error }) => ({
+              thread_id: envelope.thread_id,
+              message_id: envelope.message_id,
+              status,
+              attempts,
+              last_error: last_error ?? null,
+            })),
         });
       }
 
@@ -386,7 +412,18 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
         if (input.peer) {
           const wanted = input.peer.trim().toLowerCase();
-          const matched = allPeers.find((p) => p.peer_name.toLowerCase() === wanted);
+          const matches = allPeers.filter(
+            (p) =>
+              p.peer_name.toLowerCase() === wanted ||
+              p.original_peer_name.toLowerCase() === wanted,
+          );
+          if (matches.length > 1) {
+            return sendJson(res, 409, {
+              error: `Peer name "${input.peer}" is ambiguous. Use one of the disambiguated names.`,
+              available_peers: allPeers.map((p) => ({ peer_name: p.peer_name, mode: p.mode })),
+            });
+          }
+          const matched = matches[0];
           if (!matched) {
             return sendJson(res, 404, {
               error: `Unknown peer "${input.peer}". Check walkie_status for available peers.`,
@@ -445,7 +482,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           });
         }
 
-        const repoPath = input.repo_path ?? repoRoot;
+        const repoPath = path.resolve(input.repo_path ?? repoRoot);
         const git = inspectGit(repoPath);
         const effectiveService =
           input.service === "local-service" ? serviceName : input.service;
@@ -503,7 +540,95 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 4a. Read-only inbox summary for hooks
       if (req.method === "GET" && url.pathname === "/local/inbox/summary") {
-        return sendJson(res, 200, store.peekPendingSummary());
+        return sendJson(res, 200, {
+          local_peer_name: serviceName,
+          ...store.peekPendingSummary(),
+        });
+      }
+
+      // 4b. Sequence-based event stream used by zero-token wait clients
+      if (req.method === "GET" && url.pathname === "/local/events") {
+        const threadId = url.searchParams.get("thread_id");
+        const rawSince = url.searchParams.get("since_seq") ?? "0";
+        const rawTimeout = url.searchParams.get("timeout_sec") ?? "30";
+        const sinceSeq = Number(rawSince);
+        const timeoutSec = Number(rawTimeout);
+        if (!threadId || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+          return sendJson(res, 400, { error: "thread_id and non-negative integer since_seq are required" });
+        }
+        if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 60) {
+          return sendJson(res, 400, { error: "timeout_sec must be an integer from 1 to 60" });
+        }
+        let thread = store.getThread(threadId);
+        if (!thread) return sendJson(res, 404, { error: `Unknown thread_id "${threadId}"` });
+        const peerIsAvailable = async (threadRecord: ThreadRecord) => {
+          const peerUrl = threadRecord.peer_url;
+          if (!peerUrl) return false;
+          return (await listAvailablePeers()).some(
+            (peer) => normalizeUrl(peer.url) === normalizeUrl(peerUrl),
+          );
+        };
+
+        const hasNewEvents = () => (thread?.seq ?? 0) > sinceSeq;
+        const terminal = () => thread?.status === "RESOLVED" || thread?.status === "NEEDS_HUMAN";
+        const peerOnline = terminal() || hasNewEvents() ? true : await peerIsAvailable(thread);
+        if (!hasNewEvents() && !terminal() && peerOnline) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              unsubscribe();
+              res.off("close", onClose);
+              resolve();
+            };
+            const onEvent = (changedThreadId: string) => {
+              if (changedThreadId === threadId) finish();
+            };
+            const unsubscribe = store.onThreadEvent(onEvent);
+            const timer = setTimeout(finish, timeoutSec * 1000);
+            const onClose = () => finish();
+            res.on("close", onClose);
+            thread = store.getThread(threadId);
+            if (hasNewEvents() || terminal()) finish();
+          });
+        }
+        if (res.writableEnded || res.destroyed) return;
+        const currentThread = store.getThread(threadId);
+        if (!currentThread) return sendJson(res, 404, { error: `Unknown thread_id "${threadId}"` });
+        const events = store.getThreadEvents(threadId, sinceSeq);
+        const peerStillOnline =
+          currentThread.status === "RESOLVED" || currentThread.status === "NEEDS_HUMAN"
+            ? true
+            : await peerIsAvailable(currentThread);
+        const outboxDelivery = store.listOutbox()
+          .filter((item) =>
+            item.envelope.thread_id === threadId &&
+            (item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED"),
+          )
+          .map(({ envelope, status, attempts, last_error }) => ({
+            thread_id: envelope.thread_id,
+            message_id: envelope.message_id,
+            status,
+            attempts,
+            last_error: last_error ?? null,
+          }));
+        const nextAction =
+          currentThread.status === "RESOLVED"
+            ? "stop_resolved"
+            : currentThread.status === "NEEDS_HUMAN"
+              ? "stop_needs_human"
+              : peerStillOnline
+                ? "wait"
+                : "peer_offline";
+        return sendJson(res, 200, {
+          events,
+          outbox_delivery: outboxDelivery,
+          latest_seq: currentThread.seq ?? 0,
+          thread_status: currentThread.status,
+          next_action: nextAction,
+        });
       }
 
       // 4. Read inbox (supports event-driven wait_sec up to 25s + thread history/summary)
@@ -561,9 +686,22 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           count: messages.length,
           timed_out: timedOut,
           messages,
+          outbox_delivery: store.listOutbox()
+            .filter((item) =>
+              (item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED") &&
+              (!threadId || item.envelope.thread_id === threadId),
+            )
+            .map(({ envelope, status, attempts, last_error }) => ({
+              thread_id: envelope.thread_id,
+              message_id: envelope.message_id,
+              status,
+              attempts,
+              last_error: last_error ?? null,
+            })),
         };
         if (threadId) {
           payload.thread_history = store.getThreadHistory(threadId, 10);
+          payload.thread_status = store.getThread(threadId)?.status;
         } else {
           payload.threads = store.listThreads().map(({ peer_url: _omit, ...rest }) => rest);
         }
@@ -657,7 +795,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Internal server error";
       const statusCode = (err as { statusCode?: number })?.statusCode;
-      return sendJson(res, statusCode ?? 400, {
+      return sendJson(res, statusCode ?? (err instanceof MemoryError ? err.statusCode : 500), {
         error: msg,
         ...(err instanceof MemoryError ? { code: err.code } : {}),
       });
@@ -683,6 +821,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       peer_name: serviceName,
       port: opts.port,
       repo_root: repoRoot,
+      data_dir: path.resolve(opts.dataDir),
       pid: process.pid,
     });
     console.log(

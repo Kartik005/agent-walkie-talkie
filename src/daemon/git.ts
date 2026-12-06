@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import path from "node:path";
 
 export interface GitSnapshot {
   git_sha: string;
@@ -10,7 +11,8 @@ export interface GitSnapshot {
 
 function runGit(repoPath: string, args: string[], trimOutput = true): string | null {
   try {
-    const output = execFileSync("git", ["-C", repoPath, ...args], {
+    const resolvedRepoPath = path.resolve(repoPath || process.cwd());
+    const output = execFileSync("git", ["-C", resolvedRepoPath, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -54,9 +56,13 @@ export function inspectGit(repoPath: string, ignoredPaths: string[] = [".walkie"
       if (previousPath) dirtyFiles.push(normalizeGitPath(previousPath));
     }
   }
-  const dirty_files = dirtyFiles.filter(
+  const allDirtyFiles = dirtyFiles.filter(
     (file) => !ignored.some((entry) => file === entry || file.startsWith(`${entry}/`)),
   );
+  const dirty_files =
+    allDirtyFiles.length > 50
+      ? [...allDirtyFiles.slice(0, 50), `... (+${allDirtyFiles.length - 50} more)`]
+      : allDirtyFiles;
 
   return { git_sha: sha, head_sha: headSha, branch, dirty_files, is_git_repo: true };
 }

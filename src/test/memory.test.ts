@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { loadConfig } from "../config.js";
 import { findFreePort } from "../daemon/registry.js";
 import {
@@ -19,6 +19,15 @@ import { startDaemon } from "../daemon/server.js";
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
+
+const previousRegistryDir = process.env.WALKIE_REGISTRY_DIR;
+const testRegistryDir = mkdtempSync(path.join(os.tmpdir(), "walkie-registry-memory-"));
+process.env.WALKIE_REGISTRY_DIR = testRegistryDir;
+after(() => {
+  if (previousRegistryDir === undefined) delete process.env.WALKIE_REGISTRY_DIR;
+  else process.env.WALKIE_REGISTRY_DIR = previousRegistryDir;
+  rmSync(testRegistryDir, { recursive: true, force: true });
+});
 
 function makeTempGitRepo(): { repoDir: string; dataDir: string; cleanup: () => void } {
   const repoDir = mkdtempSync(path.join(os.tmpdir(), "walkie-memory-"));
@@ -495,6 +504,7 @@ describe("memory HTTP endpoints", () => {
   it("returns 409/413 for disabled and oversized writes and exposes bounded freshness", async () => {
     const { repoDir, dataDir, cleanup } = makeTempGitRepo();
     const port = await findFreePort(7860);
+    process.env.WALKIE_REGISTRY_DIR = path.join(repoDir, ".registry");
     const daemon = startDaemon({ port, dataDir, repoRoot: repoDir, service: "memory-test" });
     await waitListening(daemon.server);
     try {
