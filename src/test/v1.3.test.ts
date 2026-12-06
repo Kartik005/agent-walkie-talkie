@@ -541,7 +541,6 @@ test("thread event retention is capped without resetting sequence across restart
       model: "test",
       effort: "medium",
       git_sha: "no-git",
-      dials: {},
     },
     freshness: { mode: "fresh_read", files_checked: [] },
     body: { summary: "message", details: "", claims: [], ask: null },

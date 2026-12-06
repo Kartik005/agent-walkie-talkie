@@ -559,7 +559,6 @@ async function main() {
       topic: flags.topic ?? "debug-session",
       intent: flags.intent ?? "QUESTION",
       max_turns: maxTurns,
-      dials: config.defaultDials,
       body: {
         summary: flags.summary ?? "No summary provided",
         details: flags.details ?? "",

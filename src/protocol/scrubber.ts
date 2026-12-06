@@ -14,25 +14,29 @@ const RULES: PatternRule[] = [
   // Authorization Bearer / Basic tokens
   {
     regex: /\b(Bearer|Basic)\s+([A-Za-z0-9\-._~+/]+=*)/gi,
-    replace: (_m, scheme, val) =>
-      isAlreadyRedacted(val) ? `${scheme} ${val}` : `${scheme} [REDACTED:auth_token]`,
+    replace: (_m, scheme) => `${scheme} [REDACTED:auth_token]`,
   },
   // Connection strings with embedded passwords (postgres://user:pass@host, mongodb+srv://...)
   {
-    regex: /((?:https?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?):\/\/[^:\s/]+:)([^@\s/]+)(@)/gi,
+    regex: /((?:https?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?):\/\/[^:\s/]+:)([^\s/?#]+)(@)/gi,
     replace: (_m, prefix, pass, at) =>
       isAlreadyRedacted(pass) ? `${prefix}${pass}${at}` : `${prefix}[REDACTED:db_password]${at}`,
   },
   // Known API key prefixes (OpenAI/Anthropic/Stripe/GitHub/AWS/Slack)
   {
-    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
     replace: () => "[REDACTED:api_key]",
   },
-  // Generic key=value / key: value secrets
+  // Generic key=value / key: value secrets (supports prefixed env vars, quoted multi-word values, horizontal whitespace only)
   {
-    regex: /(\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)\b\s*[:=]\s*["']?)([^\s"',;}{]{6,})(["']?)/gi,
-    replace: (_m, prefix, val, suffix) =>
-      isAlreadyRedacted(val) ? `${prefix}${val}${suffix}` : `${prefix}[REDACTED:secret]${suffix}`,
+    regex: /((?:^|[^A-Za-z0-9_-])(?:[A-Za-z0-9_.-]*[_-])?(?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)(?:[_-][A-Za-z0-9_.-]*)?[ \t]*[:=][ \t]*)(?:"([^"\r\n]{6,})"|'([^'\r\n]{6,})'|([^\s"',;}{]{6,}))/gi,
+    replace: (_m, prefix, dqVal, sqVal, rawVal) => {
+      const val = dqVal ?? sqVal ?? rawVal ?? "";
+      const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : "";
+      return isAlreadyRedacted(val)
+        ? `${prefix}${quote}${val}${quote}`
+        : `${prefix}${quote}[REDACTED:secret]${quote}`;
+    },
   },
 ];
 

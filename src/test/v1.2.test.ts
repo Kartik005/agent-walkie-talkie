@@ -49,6 +49,7 @@ test("config precedence and known key resolution", () => {
     port: 7100,
     max_turns: 9,
     memory_mode: "strict",
+    dials: { disclosure: 6 },
     default_dials: { disclosure: 6, trust: 5, autonomy: 7, instrumentation: 4 },
   }));
 
@@ -56,12 +57,6 @@ test("config precedence and known key resolution", () => {
   assert.equal(config.port, 7100);
   assert.equal(config.maxTurns, 9);
   assert.equal(config.memoryMode, "strict");
-  assert.deepEqual(config.defaultDials, {
-    disclosure: 6,
-    trust: 5,
-    autonomy: 7,
-    instrumentation: 4,
-  });
 
   process.env.WALKIE_PORT = "7200";
   process.env.WALKIE_MAX_TURNS = "12";
@@ -334,7 +329,6 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
       model: "test",
       effort: "medium",
       git_sha: "0123456789abcdef0123456789abcdef01234567",
-      dials: { disclosure: 4, trust: 4, autonomy: 4, instrumentation: 3 },
       callback_url: "http://127.0.0.1:9999",
     },
     freshness: { mode: "git_verified", files_checked: [] },

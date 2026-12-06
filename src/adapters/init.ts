@@ -66,7 +66,6 @@ export function runInit(opts: InitOptions): void {
           service,
           memory_mode: "lazy",
           max_turns: DEFAULT_MAX_TURNS,
-          default_dials: { disclosure: 4, trust: 4, autonomy: 4, instrumentation: 3 },
         },
         null,
         2,

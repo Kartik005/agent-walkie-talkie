@@ -208,9 +208,10 @@ export function copyToClipboard(text: string): { ok: boolean; tool?: string; err
           ];
 
   let lastError = "no clipboard tool available";
+  const input = process.platform === "win32" ? Buffer.from(text, "utf16le") : text;
   for (const candidate of candidates) {
     const res = spawnSync(candidate.cmd, candidate.args, {
-      input: text,
+      input,
       encoding: "utf8",
       stdio: ["pipe", "ignore", "pipe"],
     });

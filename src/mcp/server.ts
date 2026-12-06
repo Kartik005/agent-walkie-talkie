@@ -221,15 +221,6 @@ async function ensureDaemonUrl(): Promise<string> {
   return inFlightEnsure;
 }
 
-const DialsInput = z
-  .object({
-    disclosure: z.number().int().min(1).max(10).optional(),
-    trust: z.number().int().min(1).max(10).optional(),
-    autonomy: z.number().int().min(1).max(10).optional(),
-    instrumentation: z.number().int().min(1).max(10).optional(),
-  })
-  .optional();
-
 async function daemonRequest(endpoint: string, init?: RequestInit, timeoutMs = 8000) {
   let baseUrl: string;
   try {
@@ -349,7 +340,7 @@ export async function startMcpServer(): Promise<void> {
         "Start a new cross-service debugging thread by sending an INTRO message and checking local Git memory freshness. " +
         "Use for: Opening the first turn of a brand-new bug investigation with a connected peer. " +
         "Do NOT use for: Replying to an existing thread (use walkie_send instead) or connecting to an unregistered remote URL (user must run `walkie join` in terminal). " +
-        "Caution: Outbound text is regex-scrubbed, but never paste raw .env files, credentials, or customer PII. Session dials constrain only your own local agent, never the receiver.",
+        "Caution: Outbound text is regex-scrubbed, but never paste raw .env files, credentials, or customer PII.",
       inputSchema: {
         peer: z
           .string()
@@ -373,7 +364,6 @@ export async function startMcpServer(): Promise<void> {
           )
           .optional(),
         ask: z.string().optional().describe("Exact first check requested from the peer"),
-        dials: DialsInput.describe("Local-only 1-10 dials (disclosure, trust, autonomy, instrumentation)"),
         max_turns: z
           .number()
           .int()
@@ -419,7 +409,6 @@ export async function startMcpServer(): Promise<void> {
           topic: args.topic,
           intent: "INTRO",
           max_turns: args.max_turns ?? envMaxTurns() ?? CONFIG.maxTurns,
-          dials: args.dials ?? CONFIG.defaultDials,
           freshness: { mode: freshnessMode, files_checked: [] },
           body: {
             summary: args.summary,
@@ -466,7 +455,7 @@ export async function startMcpServer(): Promise<void> {
           "NEEDS_HUMAN",
         ]),
         summary: z.string().min(1).describe("One-line headline of your finding, question, or resolution"),
-        details: z.string().optional().describe("Supporting context (respect your local Disclosure dial)"),
+        details: z.string().optional().describe("Supporting context"),
         claims: z
           .array(
             z.object({
@@ -478,7 +467,6 @@ export async function startMcpServer(): Promise<void> {
         ask: z.string().nullable().optional().describe("Specific next check you want the peer to perform"),
         files_checked: z.array(z.string()).optional().describe("Files freshly inspected for this turn"),
         freshness_mode: z.enum(["git_verified", "targeted_refresh", "fresh_read"]).optional(),
-        dials: DialsInput,
         peer: z.string().optional().describe("Optional logical peer override"),
         target_url: z.string().url().optional().describe("Only needed if thread has no learned peer_url"),
       },
@@ -503,7 +491,6 @@ export async function startMcpServer(): Promise<void> {
           thread_id: args.thread_id,
           topic: args.topic,
           intent: args.intent,
-          dials: args.dials ?? CONFIG.defaultDials,
           freshness: {
             mode: args.freshness_mode ?? "fresh_read",
             files_checked: args.files_checked ?? [],

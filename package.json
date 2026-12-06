@@ -27,7 +27,7 @@
   "scripts": {
     "build": "tsc && node -e \"const fs=require('fs');fs.mkdirSync('dist/adapters',{recursive:true});fs.mkdirSync('dist/test',{recursive:true});fs.copyFileSync('src/adapters/SKILL.md','dist/adapters/SKILL.md');fs.copyFileSync('src/test/package.json','dist/test/package.json');\"",
     "dev": "tsx src/cli.ts",
-    "test": "npm run build && node --test dist/test/v1.2.test.js dist/test/v1.3.test.js dist/test/memory.test.js dist/test/brief.test.js",
+    "test": "npm run build && node --test dist/test/v1.2.test.js dist/test/v1.3.test.js dist/test/memory.test.js dist/test/brief.test.js dist/test/scrubber.test.js",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

@@ -20,15 +20,6 @@ export const TURN_CAP_EXEMPT_INTENTS: ReadonlySet<Intent> = new Set([
   "NEEDS_HUMAN",
 ]);
 
-export const DialsSchema = z.object({
-  disclosure: z.number().int().min(1).max(10).default(4),
-  trust: z.number().int().min(1).max(10).default(4),
-  autonomy: z.number().int().min(1).max(10).default(4),
-  instrumentation: z.number().int().min(1).max(10).default(3),
-});
-
-export type Dials = z.infer<typeof DialsSchema>;
-
 export const SenderSchema = z.object({
   agent_id: z.string().min(1),
   service: z.string().min(1),
@@ -37,7 +28,6 @@ export const SenderSchema = z.object({
   effort: z.string().min(1),
   git_sha: z.string().min(1),
   dirty_files: z.array(z.string()).default([]),
-  dials: DialsSchema,
   callback_url: z.string().url().optional(),
 });
 
@@ -86,7 +76,6 @@ export const LocalSendRequestSchema = z.object({
   topic: z.string().min(1),
   intent: IntentSchema,
   max_turns: z.number().int().min(1).max(50).default(DEFAULT_MAX_TURNS),
-  dials: DialsSchema.partial().optional(),
   freshness: FreshnessSchema.optional(),
   body: BodySchema,
 });

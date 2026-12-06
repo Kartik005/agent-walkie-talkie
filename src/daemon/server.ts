@@ -5,7 +5,6 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { LiveLogWatcher } from "./live.js";
 import { checkFreshness, MemoryError, updateMemory } from "./memory.js";
 import {
-  DialsSchema,
   EnvelopeSchema,
   HandshakeRequestSchema,
   LocalConnectRequestSchema,
@@ -517,7 +516,6 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
             effort: input.effort,
             git_sha: git.git_sha,
             dirty_files: git.dirty_files,
-            dials: DialsSchema.parse(input.dials ?? {}),
             callback_url: getCallbackUrl(),
           },
           freshness: input.freshness ?? { mode: "fresh_read", files_checked: [] },
