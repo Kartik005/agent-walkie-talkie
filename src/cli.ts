@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInit } from "./adapters/init.js";
 import { runClaudeHook } from "./adapters/hook.js";
+import { runBrief } from "./brief.js";
 import { startMcpServer } from "./mcp/server.js";
 import { findFreePort, findLiveDaemonForRepo, unregisterLocalPeer } from "./daemon/registry.js";
 import { isLoopbackUrl, startDaemon, type DaemonHandle } from "./daemon/server.js";
@@ -606,6 +607,23 @@ async function main() {
     return;
   }
 
+  if (command === "brief") {
+    const last = flags.last === undefined ? undefined : Number(flags.last);
+    if (last !== undefined && (!Number.isInteger(last) || last < 1 || last > 100)) {
+      console.error("Invalid --last: expected integer from 1 to 100");
+      process.exitCode = 1;
+      return;
+    }
+    runBrief({
+      repoRoot,
+      copy: flags.copy === "true",
+      noGit: flags["no-git"] === "true",
+      threadId: flags.thread,
+      last,
+    });
+    return;
+  }
+
   console.log(`Usage:
   walkie host    [--port <p>] [--public-url https://...] [--token <secret>] [--service <svc>]
   walkie join    <peer_url> --token <secret> [--public-url https://...] [--port <p>] [--service <svc>]
@@ -620,7 +638,8 @@ async function main() {
   walkie send    [--peer <name> | --to <url>] --topic <t> --intent <I> --summary <s> [--details <d>] [--thread <id>]
   walkie inbox   [--status pending|unread|all] [--thread <id>] [--wait <sec>]
   walkie outbox
-  walkie retry   [--id <message_id>]`);
+  walkie retry   [--id <message_id>]
+  walkie brief   [--repo-root <dir>] [--copy] [--no-git] [--thread <id>] [--last <n>]`);
 }
 
 main().catch((err) => {
