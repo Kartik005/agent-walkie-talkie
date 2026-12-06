@@ -268,7 +268,10 @@ export class WalkieStore {
     return reverted;
   }
 
-  receiveIncoming(envelope: Envelope): { duplicate: boolean; record: InboxRecord } {
+  receiveIncoming(
+    envelope: Envelope,
+    authenticatedPeerUrl?: string,
+  ): { duplicate: boolean; record: InboxRecord } {
     const file = path.join(this.inboxDir, `${safeId(envelope.message_id)}.json`);
     const existing = this.readJson<InboxRecord>(file);
     if (existing) {
@@ -287,15 +290,12 @@ export class WalkieStore {
     const thread = storedThread ?? {
       thread_id: envelope.thread_id,
       topic: envelope.topic,
-      peer_url: envelope.sender.callback_url,
+      peer_url: authenticatedPeerUrl,
       turn: 0,
       max_turns: envelope.max_turns,
       status: "OPEN" as ThreadStatus,
       updated_at: new Date().toISOString(),
     };
-    if (envelope.sender.callback_url) {
-      thread.peer_url = envelope.sender.callback_url;
-    }
     this.applyIntentToThread(thread, envelope);
     this.saveThread(thread);
     const messageEvent = this.appendThreadEvent(envelope.thread_id, {
@@ -508,6 +508,7 @@ export class WalkieStore {
         method: "POST",
         headers,
         body: JSON.stringify(rec.envelope),
+        redirect: "error",
         signal: AbortSignal.timeout(5000),
       });
 

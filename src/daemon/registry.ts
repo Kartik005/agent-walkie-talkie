@@ -224,6 +224,7 @@ export function unregisterLocalPeer(port: number): void {
 export async function probeDaemonHealth(port: number, timeoutMs = 350): Promise<LiveHealthInfo | null> {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;

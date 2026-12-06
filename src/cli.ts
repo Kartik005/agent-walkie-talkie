@@ -8,7 +8,8 @@ import { runInit } from "./adapters/init.js";
 import { runClaudeHook } from "./adapters/hook.js";
 import { runBrief } from "./brief.js";
 import { startMcpServer } from "./mcp/server.js";
-import { findFreePort, findLiveDaemonForRepo, unregisterLocalPeer } from "./daemon/registry.js";
+import { findFreePort, findLiveDaemonForRepo, probeDaemonHealth, unregisterLocalPeer } from "./daemon/registry.js";
+import { localAuthHeaders, readLocalSecret } from "./daemon/auth.js";
 import { isLoopbackUrl, startDaemon, type DaemonHandle } from "./daemon/server.js";
 import { startAutoTunnel, type TunnelHandle } from "./daemon/tunnel.js";
 import { DEFAULT_MAX_TURNS } from "./protocol/schema.js";
@@ -57,9 +58,15 @@ function waitUntilListening(server: http.Server): Promise<void> {
 async function stopExistingRepoDaemon(repoRoot: string, dataDir: string): Promise<void> {
   const existing = await findLiveDaemonForRepo(repoRoot, dataDir);
   if (!existing) return;
+  const secretDir = existing.health.data_dir ?? existing.entry.data_dir ?? dataDir;
   try {
     await fetch(`http://127.0.0.1:${existing.entry.port}/_shutdown`, {
       method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...localAuthHeaders(readLocalSecret(secretDir)),
+      },
+      redirect: "error",
       signal: AbortSignal.timeout(1000),
     });
     await new Promise((r) => setTimeout(r, 250));
@@ -111,6 +118,7 @@ async function performHandshake(opts: {
           token: opts.localToken,
           peer_name: opts.service,
         }),
+        redirect: "error",
         signal: AbortSignal.timeout(5000),
       });
 
@@ -153,7 +161,7 @@ async function main() {
   const effectiveDataDir = resolveDataDir(repoRoot, flags["data-dir"]);
   const config = loadConfig({ repoRoot, dataDir: effectiveDataDir });
 
-  // Resolve local port for CLI utility commands if not explicitly passed
+  // Resolve local port + auth headers for CLI utility commands
   const resolveLocalPort = async (): Promise<number> => {
     if (flags.port) {
       const value = Number(flags.port);
@@ -166,6 +174,15 @@ async function main() {
     if (env !== undefined) return env;
     const live = await findLiveDaemonForRepo(repoRoot, effectiveDataDir);
     return live?.entry.port ?? config.port;
+  };
+
+  const resolveControlHeaders = async (port: number): Promise<Record<string, string>> => {
+    let secret = readLocalSecret(effectiveDataDir);
+    if (!secret) {
+      const health = await probeDaemonHealth(port, 250);
+      if (health?.data_dir) secret = readLocalSecret(health.data_dir);
+    }
+    return localAuthHeaders(secret);
   };
 
   if (command === "host") {
@@ -347,7 +364,11 @@ async function main() {
     try {
       const res = await fetch(`${baseUrl}/local/connect`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(await resolveControlHeaders(port)),
+        },
+        redirect: "error",
         body: JSON.stringify({
           peer_url: peerUrl,
           token: flags.token,
@@ -365,7 +386,10 @@ async function main() {
 
   if (command === "peers") {
     const port = await resolveLocalPort();
-    const res = await fetch(`http://127.0.0.1:${port}/local/peers`);
+    const res = await fetch(`http://127.0.0.1:${port}/local/peers`, {
+      headers: await resolveControlHeaders(port),
+      redirect: "error",
+    });
     console.log(await res.text());
     return;
   }
@@ -374,6 +398,8 @@ async function main() {
     const port = await resolveLocalPort();
     try {
       const res = await fetch(`http://127.0.0.1:${port}/local/status`, {
+        headers: await resolveControlHeaders(port),
+        redirect: "error",
         signal: AbortSignal.timeout(1500),
       });
       if (!res.ok) {
@@ -409,10 +435,13 @@ async function main() {
 
     const port = await resolveLocalPort();
     const baseUrl = `http://127.0.0.1:${port}`;
+    const authHeaders = await resolveControlHeaders(port);
     let sinceSeq = suppliedSince;
     if (sinceSeq === undefined) {
       try {
         const statusRes = await fetch(`${baseUrl}/local/status`, {
+          headers: authHeaders,
+          redirect: "error",
           signal: AbortSignal.timeout(1500),
         });
         if (!statusRes.ok) throw new Error("status request failed");
@@ -444,6 +473,8 @@ async function main() {
       });
       try {
         const res = await fetch(`${baseUrl}/local/events?${query}`, {
+          headers: authHeaders,
+          redirect: "error",
           signal: AbortSignal.timeout((timeoutSec + 5) * 1000),
         });
         if (!res.ok) {
@@ -511,7 +542,7 @@ async function main() {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new Error("Invalid port: expected integer from 1 to 65535");
     }
-    await runClaudeHook(port);
+    await runClaudeHook(port, flags.port === undefined ? effectiveDataDir : undefined);
     return;
   }
 
@@ -571,7 +602,11 @@ async function main() {
 
     const res = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(await resolveControlHeaders(port)),
+      },
+      redirect: "error",
       body: JSON.stringify(payload),
     });
     console.log(await res.text());
@@ -583,14 +618,20 @@ async function main() {
     const qs = new URLSearchParams({ status: flags.status ?? "pending" });
     if (flags.thread) qs.set("thread_id", flags.thread);
     if (flags.wait) qs.set("wait_sec", flags.wait);
-    const res = await fetch(`http://127.0.0.1:${port}/local/inbox?${qs.toString()}`);
+    const res = await fetch(`http://127.0.0.1:${port}/local/inbox?${qs.toString()}`, {
+      headers: await resolveControlHeaders(port),
+      redirect: "error",
+    });
     console.log(await res.text());
     return;
   }
 
   if (command === "outbox") {
     const port = await resolveLocalPort();
-    const res = await fetch(`http://127.0.0.1:${port}/local/outbox`);
+    const res = await fetch(`http://127.0.0.1:${port}/local/outbox`, {
+      headers: await resolveControlHeaders(port),
+      redirect: "error",
+    });
     console.log(await res.text());
     return;
   }
@@ -599,7 +640,11 @@ async function main() {
     const port = await resolveLocalPort();
     const res = await fetch(`http://127.0.0.1:${port}/local/retry`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(await resolveControlHeaders(port)),
+      },
+      redirect: "error",
       body: JSON.stringify({ message_id: flags.id }),
     });
     console.log(await res.text());

@@ -34,8 +34,8 @@ function waitListening(server: http.Server): Promise<void> {
   });
 }
 
-async function getJson<T>(url: string): Promise<T> {
-  const response = await fetch(url);
+async function getJson<T>(url: string, localSecret?: string): Promise<T> {
+  const response = await fetch(url, localSecret ? { headers: { "x-walkie-local-secret": localSecret } } : undefined);
   const text = await response.text();
   assert.equal(response.status, 200, text);
   return JSON.parse(text) as T;
@@ -48,13 +48,17 @@ async function send(
     developer: string;
     service: string;
     intent: "INTRO" | "PROPOSE_RESOLVE" | "CONFIRM_RESOLVE" | "NEEDS_HUMAN";
+    localSecret: string;
     thread_id?: string;
     target_url?: string;
   },
 ): Promise<{ thread_id: string }> {
   const response = await fetch(`${baseUrl}/local/send`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      "x-walkie-local-secret": input.localSecret,
+    },
     body: JSON.stringify({
       repo_path: input.repo,
       developer: input.developer,
@@ -167,7 +171,10 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
     daemonA.registerPeer({ url: "http://127.0.0.1:65530", label: "agent-b" });
     const ambiguous = await fetch(`${baseA}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemonA.localSecret,
+      },
       body: JSON.stringify({
         peer: "agent-b",
         topic: "duplicate-label",
@@ -177,7 +184,7 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
     });
     assert.equal(ambiguous.status, 409);
 
-    const peers = await getJson<{ peers: Array<{ peer_name: string }> }>(`${baseA}/local/peers`);
+    const peers = await getJson<{ peers: Array<{ peer_name: string }> }>(`${baseA}/local/peers`, daemonA.localSecret);
     assert.ok(peers.peers.some(
       (peer) => peer.peer_name.startsWith("agent-b@"),
     ));
@@ -187,11 +194,12 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
       developer: "dev-a",
       service: "agent-a",
       intent: "INTRO",
+      localSecret: daemonA.localSecret,
       target_url: baseB,
     });
     const bStatus = await getJson<{
       active_threads: Array<{ thread_id: string; seq?: number }>;
-    }>(`${baseB}/local/status`);
+    }>(`${baseB}/local/status`, daemonB.localSecret);
     const bThread = bStatus.active_threads.find((thread) => thread.thread_id === intro.thread_id);
     assert.ok(bThread);
 
@@ -222,13 +230,14 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
       latest_seq: number;
       thread_status: string;
       next_action: string;
-    }>(`${baseB}/local/events?thread_id=${intro.thread_id}&since_seq=${bThread.seq ?? 0}&timeout_sec=15`);
+    }>(`${baseB}/local/events?thread_id=${intro.thread_id}&since_seq=${bThread.seq ?? 0}&timeout_sec=15`, daemonB.localSecret);
 
     await send(baseA, {
       repo,
       developer: "dev-a",
       service: "agent-a",
       intent: "PROPOSE_RESOLVE",
+      localSecret: daemonA.localSecret,
       thread_id: intro.thread_id,
     });
 
@@ -256,7 +265,7 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
 
     const aStatus = await getJson<{
       active_threads: Array<{ thread_id: string; seq?: number }>;
-    }>(`${baseA}/local/status`);
+    }>(`${baseA}/local/status`, daemonA.localSecret);
     const aThread = aStatus.active_threads.find((thread) => thread.thread_id === intro.thread_id);
     assert.ok(aThread);
     const terminalWait = getJson<{
@@ -264,18 +273,19 @@ test("two same-repo daemons wake watchers and preserve unseen inbox items throug
       latest_seq: number;
       thread_status: string;
       next_action: string;
-    }>(`${baseA}/local/events?thread_id=${intro.thread_id}&since_seq=${aThread.seq ?? 0}&timeout_sec=15`);
+    }>(`${baseA}/local/events?thread_id=${intro.thread_id}&since_seq=${aThread.seq ?? 0}&timeout_sec=15`, daemonA.localSecret);
 
     await send(baseB, {
       repo,
       developer: "dev-b",
       service: "agent-b",
       intent: "CONFIRM_RESOLVE",
+      localSecret: daemonB.localSecret,
       thread_id: intro.thread_id,
     });
     const inbox = await getJson<{
       messages: Array<{ status: string; envelope: { intent: string } }>;
-    }>(`${baseB}/local/inbox?status=all&thread_id=${intro.thread_id}`);
+    }>(`${baseB}/local/inbox?status=all&thread_id=${intro.thread_id}`, daemonB.localSecret);
     assert.ok(inbox.messages.some(
       (message) => message.envelope.intent === "INTRO" && message.status === "UNREAD",
     ));
@@ -320,16 +330,18 @@ test("events stop on NEEDS_HUMAN and return peer_offline without a long wait", a
       developer: "dev-a",
       service: "actions-a",
       intent: "NEEDS_HUMAN",
+      localSecret: daemonA.localSecret,
       target_url: baseB,
     });
     await waitUntil(async () => {
       const status = await getJson<{
         active_threads: Array<{ thread_id: string }>;
-      }>(`${baseB}/local/status`);
+      }>(`${baseB}/local/status`, daemonB.localSecret);
       return status.active_threads.some((thread) => thread.thread_id === escalated.thread_id);
     });
     const human = await getJson<{ next_action: string; thread_status: string }>(
       `${baseB}/local/events?thread_id=${escalated.thread_id}&since_seq=0&timeout_sec=60`,
+      daemonB.localSecret,
     );
     assert.equal(human.thread_status, "NEEDS_HUMAN");
     assert.equal(human.next_action, "stop_needs_human");
@@ -337,7 +349,7 @@ test("events stop on NEEDS_HUMAN and return peer_offline without a long wait", a
     await waitUntil(async () => {
       const delivered = await getJson<{
         events: Array<{ delivery_status?: string }>;
-      }>(`${baseA}/local/events?thread_id=${escalated.thread_id}&since_seq=0&timeout_sec=1`);
+      }>(`${baseA}/local/events?thread_id=${escalated.thread_id}&since_seq=0&timeout_sec=1`, daemonA.localSecret);
       return delivered.events.some((event) => event.delivery_status === "SENT");
     });
 
@@ -355,6 +367,7 @@ test("events stop on NEEDS_HUMAN and return peer_offline without a long wait", a
     const before = Date.now();
     const offlineResult = await getJson<{ next_action: string }>(
       `${baseA}/local/events?thread_id=${offlineThreadId}&since_seq=100000&timeout_sec=60`,
+      daemonA.localSecret,
     );
     assert.equal(offlineResult.next_action, "peer_offline");
     assert.ok(Date.now() - before < 1_500, "offline event wait should not park for the requested 60 seconds");
@@ -385,6 +398,7 @@ test("walkie watch exits 1 with the last_error when delivery fails", async () =>
       developer: "dev",
       service: "watch-failed",
       intent: "INTRO",
+      localSecret: daemon.localSecret,
       target_url: receiver.url,
     });
     const child = spawn(process.execPath, [
@@ -406,20 +420,20 @@ test("walkie watch exits 1 with the last_error when delivery fails", async () =>
 
     const status = await getJson<{
       outbox_delivery: Array<{ thread_id: string; status: string; last_error: string | null }>;
-    }>(`${baseUrl}/local/status`);
+    }>(`${baseUrl}/local/status`, daemon.localSecret);
     const failed = status.outbox_delivery.find((item) => item.thread_id === thread.thread_id);
     assert.equal(failed?.status, "FAILED");
     assert.match(failed?.last_error ?? "", /HTTP 400/);
 
     const inbox = await getJson<{
       outbox_delivery: Array<{ thread_id: string; last_error: string | null }>;
-    }>(`${baseUrl}/local/inbox?status=all&thread_id=${thread.thread_id}`);
+    }>(`${baseUrl}/local/inbox?status=all&thread_id=${thread.thread_id}`, daemon.localSecret);
     assert.match(inbox.outbox_delivery[0]?.last_error ?? "", /permanent receiver rejection/);
 
     const events = await getJson<{
       events: Array<{ delivery_status?: string; last_error?: string }>;
       outbox_delivery: Array<{ last_error: string | null }>;
-    }>(`${baseUrl}/local/events?thread_id=${thread.thread_id}&since_seq=0&timeout_sec=1`);
+    }>(`${baseUrl}/local/events?thread_id=${thread.thread_id}&since_seq=0&timeout_sec=1`, daemon.localSecret);
     const failedEvent = events.events.find((event) => event.delivery_status === "FAILED");
     assert.match(failedEvent?.last_error ?? "", /permanent receiver rejection/);
     assert.match(events.outbox_delivery[0]?.last_error ?? "", /permanent receiver rejection/);
@@ -467,12 +481,13 @@ test("5xx outbox delivery retries while 4xx fails fast", async () => {
       developer: "dev",
       service: "retry-test",
       intent: "INTRO",
+      localSecret: daemon.localSecret,
       target_url: transient.url,
     });
     await waitUntil(async () => transient.requests() >= 2, 4_000);
     const retryStatus = await getJson<{
       outbox_delivery: Array<{ thread_id: string; status: string; attempts: number }>;
-    }>(`${baseUrl}/local/status`);
+    }>(`${baseUrl}/local/status`, daemon.localSecret);
     const retry = retryStatus.outbox_delivery.find((item) => item.thread_id === retriedThread.thread_id);
     assert.equal(retry?.status, "RETRYING");
     assert.ok((retry?.attempts ?? 0) >= 2);
@@ -482,12 +497,13 @@ test("5xx outbox delivery retries while 4xx fails fast", async () => {
       developer: "dev",
       service: "retry-test",
       intent: "INTRO",
+      localSecret: daemon.localSecret,
       target_url: permanent.url,
     });
     await waitUntil(async () => {
       const current = await getJson<{
         outbox_delivery: Array<{ thread_id: string; status: string; attempts: number }>;
-      }>(`${baseUrl}/local/status`);
+      }>(`${baseUrl}/local/status`, daemon.localSecret);
       return current.outbox_delivery.some(
         (item) => item.thread_id === failedThread.thread_id && item.status === "FAILED" && item.attempts === 1,
       );

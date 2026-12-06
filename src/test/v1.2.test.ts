@@ -120,7 +120,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
   try {
     const unknown = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: "thr_not_real",
         target_url: "http://127.0.0.1:9999",
@@ -134,7 +137,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
 
     const start = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "http://127.0.0.1:9999",
         repo_path: repo,
@@ -149,7 +155,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
 
     const capped = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: first.thread_id,
         topic: "cap-test",
@@ -179,7 +188,10 @@ test("SSRF allowlist blocks unregistered remote send targets", async () => {
   try {
     const blocked = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "https://example.invalid",
         topic: "ssrf",
@@ -203,7 +215,10 @@ test("SSRF allowlist blocks unregistered remote send targets", async () => {
 
     const bound = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "https://peer.example",
         topic: "bound",
@@ -346,7 +361,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const confirm = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: confirmThread,
         topic: "bypass",
@@ -359,7 +377,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const needsHumanStart = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "http://127.0.0.1:9999",
         topic: "human",
@@ -373,7 +394,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const needsHuman = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: needsHumanFirst.thread_id,
         topic: "human",

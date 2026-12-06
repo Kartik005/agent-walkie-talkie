@@ -1,3 +1,6 @@
+import { localAuthHeaders, readLocalSecret } from "../daemon/auth.js";
+import { probeDaemonHealth } from "../daemon/registry.js";
+
 interface HookInput {
   hook_event_name?: string;
   hookEventName?: string;
@@ -31,7 +34,7 @@ function readStdinSafe(): Promise<string> {
   });
 }
 
-export async function runClaudeHook(port: number): Promise<void> {
+export async function runClaudeHook(port: number, dataDir?: string): Promise<void> {
   const rawStdin = await readStdinSafe();
   let eventName = "UserPromptSubmit";
   let isAntigravity = false;
@@ -51,7 +54,14 @@ export async function runClaudeHook(port: number): Promise<void> {
 
   let summary: InboxSummary | null = null;
   try {
+    let secret = dataDir ? readLocalSecret(dataDir) : undefined;
+    if (!secret) {
+      const health = await probeDaemonHealth(port, 250);
+      if (health?.data_dir) secret = readLocalSecret(health.data_dir);
+    }
     const res = await fetch(`http://127.0.0.1:${port}/local/inbox/summary`, {
+      headers: localAuthHeaders(secret),
+      redirect: "error",
       signal: AbortSignal.timeout(400),
     });
     if (!res.ok) {

@@ -1,7 +1,13 @@
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import path from "node:path";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import {
+  ensureLocalSecret,
+  hasValidRemoteAuth,
+  isLocalClient,
+  validateLocalControl,
+} from "./auth.js";
 import { LiveLogWatcher } from "./live.js";
 import { checkFreshness, MemoryError, updateMemory } from "./memory.js";
 import {
@@ -45,17 +51,7 @@ export function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-function safeTokenMatch(expected: string, actual: string): boolean {
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(actual, "utf8");
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
-}
-
-export function hasValidRemoteAuth(sessionToken: string | undefined, headerToken: string): boolean {
-  if (!sessionToken || !headerToken) return false;
-  return safeTokenMatch(sessionToken, headerToken);
-}
+export { hasValidRemoteAuth };
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -97,14 +93,6 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(JSON.stringify(payload, null, 2));
 }
 
-function isLocalClient(req: http.IncomingMessage): boolean {
-  if (req.headers["x-forwarded-for"] || req.headers["cf-connecting-ip"]) {
-    return false;
-  }
-  const addr = req.socket.remoteAddress ?? "";
-  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
-}
-
 export interface DaemonOptions {
   port: number;
   dataDir: string;
@@ -120,6 +108,7 @@ export interface DaemonHandle {
   server: http.Server;
   port: number;
   service: string;
+  localSecret: string;
   setPublicUrl: (url: string) => void;
   registerPeer: (peer: { url: string; token?: string; label?: string }) => void;
   close: () => Promise<void>;
@@ -129,6 +118,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
   if (opts.publicUrl?.trim() && !opts.token?.trim()) {
     throw new Error("Refusing to start remote daemon: --public-url requires a non-empty --token.");
   }
+  const localSecret = ensureLocalSecret(opts.dataDir);
   const liveWatcher = new LiveLogWatcher();
   const inboxEvents = new EventEmitter();
   const connectedPeers = new Map<string, ConnectedPeer>();
@@ -157,9 +147,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     tokenResolver: (targetUrl) => {
       const normalized = normalizeUrl(targetUrl);
       const peer = connectedPeers.get(normalized);
-      if (peer?.token) return peer.token;
-      if (!isLoopbackUrl(normalized)) return sessionToken;
-      return undefined;
+      return peer?.token;
     },
   });
   store.onThreadEvent((threadId, event) => inboxEvents.emit("thread-event", threadId, event));
@@ -207,6 +195,13 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${opts.port}`);
 
     try {
+      const forwardedProto = Array.isArray(req.headers["x-forwarded-proto"])
+        ? req.headers["x-forwarded-proto"][0]
+        : req.headers["x-forwarded-proto"];
+      if (publicUrl?.startsWith("https://") && forwardedProto?.trim().toLowerCase() === "http") {
+        return sendJson(res, 403, { error: "Plain HTTP is rejected for HTTPS public endpoints" });
+      }
+
       // 1. Health check (used by walkie mcp for version/config/repo drift checks)
       if (req.method === "GET" && url.pathname === "/health") {
         if (!isLocalClient(req)) {
@@ -227,8 +222,9 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 1b. Graceful loopback-only shutdown
       if (req.method === "POST" && url.pathname === "/_shutdown") {
-        if (!isLocalClient(req)) {
-          return sendJson(res, 403, { error: "Shutdown is loopback-only" });
+        const authCheck = validateLocalControl(req, localSecret, opts.port);
+        if (!authCheck.ok) {
+          return sendJson(res, authCheck.status, { error: authCheck.error });
         }
         sendJson(res, 200, { shutting_down: true });
         setImmediate(() => {
@@ -239,7 +235,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 1c. Mutual peer handshake (called by `walkie join`)
       if (req.method === "POST" && url.pathname === "/handshake") {
-        if (!isLocalClient(req)) {
+        if (!isLocalClient(req) || Boolean(publicUrl)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
           if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
@@ -267,7 +263,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 2. Peer-to-peer async receiver
       if (req.method === "POST" && url.pathname === "/message") {
-        if (!isLocalClient(req)) {
+        if (!isLocalClient(req) || Boolean(publicUrl)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
           if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
@@ -280,7 +276,19 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           return sendJson(res, 400, { error: "Invalid envelope", issues: parsed.error.issues });
         }
 
-        const { duplicate } = store.receiveIncoming(parsed.data);
+        const rawCallback = parsed.data.sender.callback_url
+          ? normalizeUrl(parsed.data.sender.callback_url)
+          : undefined;
+        let authenticatedPeerUrl: string | undefined;
+        if (rawCallback && connectedPeers.has(rawCallback)) {
+          authenticatedPeerUrl = rawCallback;
+        } else if (isLocalClient(req) && !publicUrl && rawCallback && isLoopbackUrl(rawCallback)) {
+          authenticatedPeerUrl = rawCallback;
+        } else if (connectedPeers.size === 1) {
+          authenticatedPeerUrl = Array.from(connectedPeers.keys())[0];
+        }
+
+        const { duplicate } = store.receiveIncoming(parsed.data, authenticatedPeerUrl);
         if (!duplicate) {
           inboxEvents.emit("incoming", parsed.data.thread_id);
         }
@@ -295,8 +303,11 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       }
 
       // --- Local-only control plane (blocked over tunnels) ---
-      if (url.pathname.startsWith("/local/") && !isLocalClient(req)) {
-        return sendJson(res, 403, { error: "Local control endpoints are loopback-only" });
+      if (url.pathname.startsWith("/local/")) {
+        const authCheck = validateLocalControl(req, localSecret, opts.port);
+        if (!authCheck.ok) {
+          return sendJson(res, authCheck.status, { error: authCheck.error });
+        }
       }
 
       // 2a. Agent-safe status summary (logical peer names only; zero tokens or remote URLs)
@@ -393,13 +404,13 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           if (!existingThread) {
             const active = store.listThreads().map((t) => ({
               thread_id: t.thread_id,
-              topic: t.topic,
               status: t.status,
               turn: t.turn,
               max_turns: t.max_turns,
             }));
             return sendJson(res, 404, {
               error: `Unknown thread_id "${input.thread_id}". Do not invent thread IDs; omit thread_id only when starting a brand-new session.`,
+              active_count: active.length,
               active_threads: active,
             });
           }
@@ -448,11 +459,10 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           });
         }
 
-        // SSRF guard: non-localhost targets must be registered via handshake/connect or already bound to this thread
+        // SSRF guard: non-localhost targets must be registered via handshake/connect
         const isAllowedTarget =
           isLoopbackUrl(resolvedUrl) ||
-          connectedPeers.has(resolvedUrl) ||
-          (existingThread?.peer_url && normalizeUrl(existingThread.peer_url) === resolvedUrl);
+          connectedPeers.has(resolvedUrl);
 
         if (!isAllowedTarget) {
           return sendJson(res, 403, {
@@ -477,7 +487,12 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           store.saveThread(thread);
           return sendJson(res, 409, {
             error: `Circuit breaker tripped: thread ${threadId} reached max_turns (${thread.max_turns}). Summarize findings and escalate with NEEDS_HUMAN.`,
-            thread,
+            thread: {
+              thread_id: thread.thread_id,
+              status: thread.status,
+              turn: thread.turn,
+              max_turns: thread.max_turns,
+            },
           });
         }
 
@@ -831,6 +846,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     server,
     port: opts.port,
     service: serviceName,
+    localSecret,
     setPublicUrl: (nextUrl: string) => {
       publicUrl = normalizeUrl(nextUrl);
     },

@@ -511,7 +511,10 @@ describe("memory HTTP endpoints", () => {
       writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ memory_mode: "off" }));
       const disabled = await fetch(`http://127.0.0.1:${port}/local/memory`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-walkie-local-secret": daemon.localSecret,
+        },
         body: JSON.stringify({ target: "lessons", content: "No write" }),
       });
       assert.equal(disabled.status, 409);
@@ -520,7 +523,10 @@ describe("memory HTTP endpoints", () => {
       writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({ memory_mode: "lazy" }));
       const oversized = await fetch(`http://127.0.0.1:${port}/local/memory`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-walkie-local-secret": daemon.localSecret,
+        },
         body: JSON.stringify({
           target: "service-card",
           content: "x".repeat(MEMORY_LIMITS.MAX_SERVICE_CARD_WRITE_BYTES + 1),
@@ -536,7 +542,10 @@ describe("memory HTTP endpoints", () => {
       );
       const freshness = await fetch(`http://127.0.0.1:${port}/local/freshness`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-walkie-local-secret": daemon.localSecret,
+        },
         body: JSON.stringify({ repo_path: repoDir }),
       });
       assert.equal(freshness.status, 200);
