@@ -1,6 +1,6 @@
 {
   "name": "agent-walkie-talkie",
-  "version": "1.2.0",
+  "version": "0.3.0",
   "description": "Local-first MCP shim and peer-to-peer HTTP daemon for cross-repo and cross-developer AI agent debugging.",
   "type": "module",
   "license": "MIT",
@@ -12,8 +12,10 @@
   },
   "files": [
     "dist",
+    "!dist/test",
     "README.md",
-    "ARCHITECTURE.md"
+    "ARCHITECTURE.md",
+    "SECURITY.md"
   ],
   "keywords": [
     "mcp",

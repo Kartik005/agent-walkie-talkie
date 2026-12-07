@@ -10,7 +10,9 @@ import { findFreePort } from "../daemon/registry.js";
 import { inspectGit } from "../daemon/git.js";
 import { WalkieStore } from "../daemon/store.js";
 import { EnvelopeSchema } from "../protocol/schema.js";
-import { updatePollingBudgetHint } from "../mcp/server.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMcpServer, updatePollingBudgetHint } from "../mcp/server.js";
 import { runInit } from "../adapters/init.js";
 
 const previousRegistryDir = process.env.WALKIE_REGISTRY_DIR;
@@ -683,6 +685,163 @@ test("init writes portable PATH-based commands", () => {
     assert.doesNotMatch(generated, new RegExp(repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.match(generated, /walkie hook/);
   } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("walkie_session_start defaults to preview without /local/send or state, and sends only with mode='send'", async () => {
+  const repo = mkdtempSync(path.join(tmpdir(), "walkie-v13-mcp-gate-"));
+  useRegistryDir(repo);
+  const dataDir = path.join(repo, ".walkie");
+  const receiver = await createReceiver(202, "accepted");
+  const port = await findFreePort(8500);
+  const daemon = startDaemon({
+    port,
+    dataDir,
+    repoRoot: repo,
+    service: "mcp-gate",
+  });
+
+  const seenRequests: Array<{ method: string; url: string }> = [];
+  const spyProxy = http.createServer((req, res) => {
+    const reqUrl = req.url ?? "/";
+    const method = req.method ?? "GET";
+    seenRequests.push({ method, url: reqUrl });
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", async () => {
+      try {
+        const body = chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : undefined;
+        const headers: Record<string, string> = {};
+        if (req.headers["content-type"]) headers["content-type"] = String(req.headers["content-type"]);
+        if (req.headers["x-walkie-local-secret"]) {
+          headers["x-walkie-local-secret"] = String(req.headers["x-walkie-local-secret"]);
+        }
+        const upstream = await fetch(`http://127.0.0.1:${port}${reqUrl}`, {
+          method,
+          headers,
+          body,
+        });
+        const upstreamBody = await upstream.text();
+        res.writeHead(upstream.status, {
+          "content-type": upstream.headers.get("content-type") ?? "application/json",
+        });
+        res.end(upstreamBody);
+      } catch (err) {
+        res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: String(err) }));
+      }
+    });
+  });
+
+  await Promise.all([
+    waitListening(daemon.server),
+    new Promise<void>((resolve, reject) => {
+      spyProxy.once("error", reject);
+      spyProxy.listen(0, "127.0.0.1", resolve);
+    }),
+  ]);
+  const spyAddress = spyProxy.address();
+  assert.ok(spyAddress && typeof spyAddress !== "string");
+  const spyUrl = `http://127.0.0.1:${spyAddress.port}`;
+  daemon.registerPeer({ url: receiver.url, label: "peer-svc" });
+
+  const mcpServer = createMcpServer({
+    daemonUrl: spyUrl,
+    repoPath: repo,
+    dataDir,
+    developer: "dev-a",
+    service: "mcp-gate",
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "walkie-test-client", version: "1.0.0" });
+  await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+
+  try {
+    const toolList = await client.listTools();
+    assert.equal(toolList.tools.length, 6);
+
+    const baseArgs = {
+      peer: "peer-svc",
+      topic: "auth-refresh-401",
+      scope: "Bug A",
+      selected_bugs: ["Bug A: 401 on token refresh"],
+      summary: "Refresh returns 401 when cookie lacks SameSite=None",
+      details: "Reproduced locally on POST /auth/refresh",
+      ask: "Check auth middleware logs for refresh_token cookie presence",
+    };
+
+    // 1. Default (omitted mode) -> preview only, 0 /local/send calls, 0 thread/outbox state
+    const defaultResult = await client.callTool({
+      name: "walkie_session_start",
+      arguments: baseArgs,
+    });
+    assert.notEqual(defaultResult.isError, true);
+    const defaultText = (defaultResult.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+    assert.match(defaultText, /Pre-Send Recap/);
+    assert.match(defaultText, /\*\*Peer:\*\* peer-svc/);
+    assert.match(defaultText, /\*\*Scope \/ Selected Bug\(s\):\*\* Bug A \(Bug A: 401 on token refresh\)/);
+    assert.match(defaultText, /\*\*Context:\*\* Refresh returns 401/);
+    assert.match(defaultText, /\*\*First Ask:\*\* Check auth middleware logs/);
+    assert.match(defaultText, /STOP/);
+    assert.match(defaultText, /y\/n/);
+    assert.match(defaultText, /mode:\s*"send"/);
+    assert.equal(seenRequests.filter((r) => r.url === "/local/send").length, 0);
+
+    // 2. Explicit mode: "preview" -> still 0 /local/send calls, 0 thread/outbox state
+    const previewResult = await client.callTool({
+      name: "walkie_session_start",
+      arguments: { ...baseArgs, mode: "preview" },
+    });
+    assert.notEqual(previewResult.isError, true);
+    assert.equal(seenRequests.filter((r) => r.url === "/local/send").length, 0);
+
+    const store = new WalkieStore(dataDir);
+    assert.equal(store.listThreads().length, 0);
+    assert.equal(store.listOutbox().length, 0);
+    assert.equal(receiver.requests(), 0);
+    const statusBeforeSend = await getJson<{
+      active_threads: unknown[];
+      outbox_delivery: unknown[];
+    }>(`http://127.0.0.1:${port}/local/status`, daemon.localSecret);
+    assert.equal(statusBeforeSend.active_threads.length, 0);
+    assert.equal(statusBeforeSend.outbox_delivery.length, 0);
+
+    // 3. Explicit mode: "send" -> calls /local/send and creates thread + outbox entry
+    const sendResult = await client.callTool({
+      name: "walkie_session_start",
+      arguments: { ...baseArgs, mode: "send" },
+    });
+    assert.notEqual(sendResult.isError, true);
+    assert.equal(seenRequests.filter((r) => r.url === "/local/send").length, 1);
+
+    const sendText = (sendResult.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+    const parsedSend = JSON.parse(sendText) as {
+      handshake: { thread_id: string; status: string };
+    };
+    assert.match(parsedSend.handshake.thread_id, /^thr_/);
+    assert.equal(store.listThreads().length, 1);
+    assert.ok(store.listOutbox().some((item) => item.envelope.thread_id === parsedSend.handshake.thread_id));
+    await waitUntil(async () => receiver.requests() === 1);
+    const statusAfterSend = await getJson<{
+      active_threads: Array<{ thread_id: string }>;
+    }>(`http://127.0.0.1:${port}/local/status`, daemon.localSecret);
+    assert.equal(statusAfterSend.active_threads.length, 1);
+    assert.equal(statusAfterSend.active_threads[0]?.thread_id, parsedSend.handshake.thread_id);
+
+    // 4. /walkie prompt encodes multi-bug disambiguation & recap gate
+    const promptResult = await client.getPrompt({ name: "walkie" });
+    const promptText = promptResult.messages[0]?.content.type === "text"
+      ? promptResult.messages[0].content.text
+      : "";
+    assert.match(promptText, /Bug A/);
+    assert.match(promptText, /Bug B/);
+    assert.match(promptText, /Pre-Send Recap/);
+    assert.match(promptText, /mode: "send"/);
+    assert.match(promptText, /y.*\/.*n|y`\/`n/);
+  } finally {
+    await Promise.all([client.close(), mcpServer.close()]);
+    await Promise.all([daemon.close(), closeServer(spyProxy), closeServer(receiver.server)]);
     rmSync(repo, { recursive: true, force: true });
   }
 });

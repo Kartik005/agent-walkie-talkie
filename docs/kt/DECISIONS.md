@@ -25,7 +25,7 @@
 - **Rejected:** Long-blocking `SessionStart`/prompt hooks on Copilot or emitting raw peer text in hook stdout.
 - **Why:** Only Claude Code exposes a continuation-blocking `Stop` hook; keeping `stop_hook_active` seq gating + WT-03 count-only output prevents infinite loops and prompt injection.
 
-## ADR-06: Defer MCP Elicitation & Keep Safe `walkie brief` + Freeze Memory
-- **Chose:** Keep prompt-level Turn-1 `Peer / Context / First Ask` gate (`SKILL.md`), `docs/kt/` + `walkie brief`, and freeze `src/daemon/memory.ts` (`684` lines) until `0.3.0` ships after live session capture.
+## ADR-06: Defer MCP Elicitation & Enforce Turn-1 Preview Gate + Freeze Memory
+- **Chose:** Code-enforce Turn-1 Pre-Send Recap via `walkie_session_start` `mode: "preview"` default (0 `/local/send` calls until explicit `y`/`n` confirmation triggers `mode: "send"`, paired with multi-bug scoping in `/walkie` and `SKILL.md`), keep `docs/kt/` + `walkie brief`, and freeze `src/daemon/memory.ts` (`684` lines) for `0.3.0`.
 - **Rejected:** MCP `elicitation` (auto-declined by VS Code Claude extension), browser scraping, or expanding `.walkie/` memory before core E2E validation.
-- **Why:** Avoids client breakages and keeps focus on proven security boundaries and real peer debugging sessions.
+- **Why:** Avoids client breakages while guaranteeing Turn-1 never sends unconfirmed `INTRO` messages and keeping focus on proven security boundaries.

@@ -241,21 +241,19 @@ async function ensureDaemonUrl(): Promise<string> {
   return inFlightEnsure;
 }
 
-async function daemonRequest(endpoint: string, init?: RequestInit, timeoutMs = 8000) {
-  let baseUrl: string;
-  try {
-    baseUrl = await ensureDaemonUrl();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, status: 0, data: { error: message } };
-  }
-
+async function fetchDaemonJson(
+  baseUrl: string,
+  secretDataDir: string,
+  endpoint: string,
+  init?: RequestInit,
+  timeoutMs = 8000,
+) {
   try {
     const res = await fetch(`${baseUrl}${endpoint}`, {
       ...init,
       headers: {
         "content-type": "application/json",
-        ...localAuthHeaders(readLocalSecret(activeDaemonDataDir)),
+        ...localAuthHeaders(readLocalSecret(secretDataDir)),
         ...(init?.headers ?? {}),
       },
       redirect: "error",
@@ -279,6 +277,18 @@ async function daemonRequest(endpoint: string, init?: RequestInit, timeoutMs = 8
       },
     };
   }
+}
+
+async function daemonRequest(endpoint: string, init?: RequestInit, timeoutMs = 8000) {
+  let baseUrl: string;
+  try {
+    baseUrl = await ensureDaemonUrl();
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 0, data: { error: message } };
+  }
+
+  return fetchDaemonJson(baseUrl, activeDaemonDataDir, endpoint, init, timeoutMs);
 }
 
 function escapeAttr(raw: string): string {
@@ -400,7 +410,29 @@ export function updatePollingBudgetHint(
   }
 }
 
-export async function startMcpServer(): Promise<void> {
+export interface McpServerOptions {
+  daemonUrl?: string;
+  repoPath?: string;
+  dataDir?: string;
+  developer?: string;
+  service?: string;
+  effort?: string;
+  maxTurns?: number;
+}
+
+export function createMcpServer(options: McpServerOptions = {}): McpServer {
+  const repoPath = options.repoPath ?? REPO_PATH;
+  const dataDir = options.dataDir ?? DATA_DIR;
+  const defaultDev = options.developer ?? DEFAULT_DEV;
+  const defaultService = options.service ?? DEFAULT_SERVICE;
+  const defaultEffort = options.effort ?? DEFAULT_EFFORT;
+  const defaultMaxTurns = options.maxTurns ?? envMaxTurns() ?? CONFIG.maxTurns;
+  const explicitDaemonUrl = options.daemonUrl?.trim().replace(/\/+$/, "");
+  const requestDaemon = explicitDaemonUrl
+    ? (endpoint: string, init?: RequestInit, timeoutMs = 8000) =>
+        fetchDaemonJson(explicitDaemonUrl, dataDir, endpoint, init, timeoutMs)
+    : daemonRequest;
+
   const server = new McpServer({
     name: "agent-walkie",
     version: APP_VERSION,
@@ -425,7 +457,7 @@ export async function startMcpServer(): Promise<void> {
       },
     },
     async () => {
-      const res = await daemonRequest("/local/status");
+      const res = await requestDaemon("/local/status");
       return formatUntrustedStatusResult(res);
     },
   );
@@ -436,11 +468,19 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Start Walkie Session",
       description:
-        "Start a new cross-service debugging thread by sending an INTRO message and checking local Git memory freshness. " +
-        "Use for: Opening the first turn of a brand-new bug investigation with a connected peer. " +
-        "Do NOT use for: Replying to an existing thread (use walkie_send instead) or connecting to an unregistered remote URL (user must run `walkie join` in terminal). " +
+        "Preview or start a new cross-service debugging thread (INTRO) with a code-enforced Pre-Send Recap gate. " +
+        "Multi-bug rule: If 2+ bugs/issues are discussed in chat, list them (Bug A, Bug B, ...) and ask the user which bug(s) to scope BEFORE drafting INTRO. " +
+        "Recap rule: Call with mode='preview' (default) first to generate the Pre-Send Recap (Peer, Scope / Selected Bug(s), Context, First Ask) without sending; stop, show the recap to the user, and wait for explicit y/n confirmation before calling again with mode='send'. " +
+        "Use for: Opening turn 1 of a scoped bug investigation with a connected peer. " +
+        "Do NOT use for: Calling mode='send' without explicit user y/n confirmation, replying to an existing thread (use walkie_send instead), or connecting to an unregistered remote URL (user must run `walkie join` in terminal). " +
         "Caution: Outbound text is regex-scrubbed, but never paste raw .env files, credentials, or customer PII.",
       inputSchema: {
+        mode: z
+          .enum(["preview", "send"])
+          .default("preview")
+          .describe(
+            "Gate mode: 'preview' (default) returns a Pre-Send Recap without calling /local/send; 'send' transmits INTRO only after explicit user y/n confirmation.",
+          ),
         peer: z
           .string()
           .min(1)
@@ -452,6 +492,15 @@ export async function startMcpServer(): Promise<void> {
           .optional()
           .describe("Optional localhost fallback URL (remote peers must connect via terminal `walkie join`)"),
         topic: z.string().min(1).describe("Short slug/title for the bug or branch"),
+        scope: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Explicit bug scope chosen by the user when multiple bugs were discussed"),
+        selected_bugs: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Selected bug label(s)/title(s) when scoping from multiple bugs discussed in chat"),
         summary: z.string().min(1).describe("One-line problem framing and hypothesis"),
         details: z.string().optional().describe("Concrete repro steps and local proof (never paste raw secrets)"),
         claims: z
@@ -483,9 +532,44 @@ export async function startMcpServer(): Promise<void> {
       },
     },
     async (args) => {
-      const freshness = await daemonRequest("/local/freshness", {
+      const firstAsk =
+        args.ask ??
+        "Confirm the repro against your service, share relevant evidence, and note anything you need from me.";
+
+      if (args.mode !== "send") {
+        const peerLabel = args.peer ?? args.peer_url ?? "(auto-select connected peer)";
+        const selectedList = args.selected_bugs?.map((bug) => bug.trim()).filter(Boolean) ?? [];
+        const scopeLabel =
+          args.scope?.trim() && selectedList.length > 0
+            ? `${args.scope.trim()} (${selectedList.join(", ")})`
+            : selectedList.length > 0
+              ? selectedList.join(", ")
+              : args.scope?.trim()
+                ? args.scope.trim()
+                : args.topic;
+        const contextText = args.details?.trim()
+          ? `${args.summary} (${args.details.trim()})`
+          : args.summary;
+
+        const recap = [
+          "Pre-Send Recap (NOT sent — mode=\"preview\", 0 /local/send calls, no thread created):",
+          `- **Peer:** ${peerLabel}`,
+          `- **Scope / Selected Bug(s):** ${scopeLabel}`,
+          `- **Context:** ${contextText}`,
+          `- **First Ask:** ${firstAsk}`,
+          "",
+          `STOP. Show this Pre-Send Recap to the user and ask: "Send this to ${peerLabel}? (y/n)"`,
+          'Wait for explicit user `y`/`n` confirmation before calling `walkie_session_start` again with `mode: "send"` (and if 2+ bugs were discussed without scoping yet, list `Bug A`, `Bug B`, ... and ask which bug(s) to scope first).',
+        ].join("\n");
+
+        return {
+          content: [{ type: "text" as const, text: recap }],
+        };
+      }
+
+      const freshness = await requestDaemon("/local/freshness", {
         method: "POST",
-        body: JSON.stringify({ repo_path: REPO_PATH }),
+        body: JSON.stringify({ repo_path: repoPath }),
       });
       const freshnessReport = objectRecord(freshness.data) ?? {};
       const freshnessMode =
@@ -495,27 +579,25 @@ export async function startMcpServer(): Promise<void> {
           freshnessReport.recommended_freshness_mode === "fresh_read")
           ? freshnessReport.recommended_freshness_mode
           : "fresh_read";
-      const sendRes = await daemonRequest("/local/send", {
+      const sendRes = await requestDaemon("/local/send", {
         method: "POST",
         body: JSON.stringify({
           peer: args.peer,
           target_url: args.peer_url,
-          repo_path: REPO_PATH,
-          developer: args.developer ?? DEFAULT_DEV,
-          service: args.service ?? DEFAULT_SERVICE,
+          repo_path: repoPath,
+          developer: args.developer ?? defaultDev,
+          service: args.service ?? defaultService,
           model: args.model ?? getDefaultModel(server),
-          effort: args.effort ?? DEFAULT_EFFORT,
+          effort: args.effort ?? defaultEffort,
           topic: args.topic,
           intent: "INTRO",
-          max_turns: args.max_turns ?? envMaxTurns() ?? CONFIG.maxTurns,
+          max_turns: args.max_turns ?? defaultMaxTurns,
           freshness: { mode: freshnessMode, files_checked: [] },
           body: {
             summary: args.summary,
             details: args.details ?? "",
             claims: args.claims ?? [],
-            ask:
-              args.ask ??
-              "Confirm the repro against your service, share relevant evidence, and note anything you need from me.",
+            ask: firstAsk,
           },
         }),
       });
@@ -577,16 +659,16 @@ export async function startMcpServer(): Promise<void> {
       },
     },
     async (args) => {
-      const res = await daemonRequest("/local/send", {
+      const res = await requestDaemon("/local/send", {
         method: "POST",
         body: JSON.stringify({
           peer: args.peer,
           target_url: args.target_url,
-          repo_path: REPO_PATH,
-          developer: DEFAULT_DEV,
-          service: DEFAULT_SERVICE,
+          repo_path: repoPath,
+          developer: defaultDev,
+          service: defaultService,
           model: getDefaultModel(server),
-          effort: DEFAULT_EFFORT,
+          effort: defaultEffort,
           thread_id: args.thread_id,
           topic: args.topic,
           intent: args.intent,
@@ -644,7 +726,7 @@ export async function startMcpServer(): Promise<void> {
       const waitSec = args.wait_sec ? Math.max(0, Math.min(25, Math.floor(args.wait_sec))) : 0;
       if (waitSec > 0) qs.set("wait_sec", String(waitSec));
 
-      const res = await daemonRequest(`/local/inbox?${qs.toString()}`, undefined, (waitSec + 8) * 1000);
+      const res = await requestDaemon(`/local/inbox?${qs.toString()}`, undefined, (waitSec + 8) * 1000);
       if (res.ok && args.thread_id) {
         const data = objectRecord(res.data);
         if (data) updatePollingBudgetHint(data, args.thread_id, consecutiveEmptyPolls);
@@ -686,7 +768,7 @@ export async function startMcpServer(): Promise<void> {
           correlation_id: args.correlation_id,
           stop: String(args.stop ?? true),
         });
-        const res = await daemonRequest(`/local/live/capture?${qs.toString()}`);
+        const res = await requestDaemon(`/local/live/capture?${qs.toString()}`);
         return formatUntrustedLiveCaptureResult(res, args.thread_id);
       }
 
@@ -701,9 +783,9 @@ export async function startMcpServer(): Promise<void> {
       if (args.action === "ack" && args.log_path) {
         const resolvedLog = path.isAbsolute(args.log_path)
           ? args.log_path
-          : path.resolve(REPO_PATH, args.log_path);
+          : path.resolve(repoPath, args.log_path);
 
-        const watchRes = await daemonRequest("/local/live/watch", {
+        const watchRes = await requestDaemon("/local/live/watch", {
           method: "POST",
           body: JSON.stringify({
             correlation_id: args.correlation_id,
@@ -716,14 +798,14 @@ export async function startMcpServer(): Promise<void> {
       }
 
       const isArm = args.action === "arm";
-      const res = await daemonRequest("/local/send", {
+      const res = await requestDaemon("/local/send", {
         method: "POST",
         body: JSON.stringify({
-          repo_path: REPO_PATH,
-          developer: DEFAULT_DEV,
-          service: DEFAULT_SERVICE,
+          repo_path: repoPath,
+          developer: defaultDev,
+          service: defaultService,
           model: getDefaultModel(server),
-          effort: DEFAULT_EFFORT,
+          effort: defaultEffort,
           thread_id: args.thread_id,
           topic: args.topic,
           intent: isArm ? "LIVE_ARM" : "LIVE_ACK",
@@ -775,10 +857,10 @@ export async function startMcpServer(): Promise<void> {
       },
     },
     async (args) => {
-      const res = await daemonRequest("/local/memory", {
+      const res = await requestDaemon("/local/memory", {
         method: "POST",
         body: JSON.stringify({
-          repo_path: REPO_PATH,
+          repo_path: repoPath,
           target: args.target,
           content: args.content,
           related_files: args.related_files ?? [],
@@ -794,7 +876,7 @@ export async function startMcpServer(): Promise<void> {
     {
       title: "Walkie Debugging Session",
       description:
-        "State-aware entry point for cross-service agent debugging. Checks connection status, guides host/join setup if disconnected, handles incoming peer messages, or shows a 3-bullet Pre-Send Recap before starting.",
+        "State-aware entry point for cross-service agent debugging. Checks connection status, guides host/join setup if disconnected, handles incoming peer messages, or enforces multi-bug scoping and a Pre-Send Recap gate before starting.",
       argsSchema: {
         context: z.string().optional().describe("Optional bug description, topic, or repro notes"),
       },
@@ -805,11 +887,11 @@ export async function startMcpServer(): Promise<void> {
         : "";
       let memoryContext = "";
       if (getPromptMemoryMode() !== "off") {
-        const freshness = await daemonRequest(
+        const freshness = await requestDaemon(
           "/local/freshness",
           {
             method: "POST",
-            body: JSON.stringify({ repo_path: REPO_PATH }),
+            body: JSON.stringify({ repo_path: repoPath }),
           },
           2000,
         );
@@ -870,13 +952,16 @@ export async function startMcpServer(): Promise<void> {
                 `     • If the peer sent \`CONFIRM_RESOLVE\`, present a concise **Resolution Summary** (Root Cause, Changes Made, Verification, Human Follow-Ups).\n` +
                 `     • Otherwise, summarize what the peer is asking, verify locally against your code/logs, keep any test servers alive until \`CONFIRM_RESOLVE\`, and reply with ONE focused \`walkie_send\` message before calling \`walkie_inbox(thread_id=..., wait_sec=25)\`.\n\n` +
                 `   - **If \`connected: true\` AND inbox is empty (initiating a new session):**\n` +
-                `     Extract the bug context from this chat (or ask 1 brief question for symptom + repro steps if the chat is blank). Check local files if needed so you have concrete proof.\n` +
-                `     Before sending the FIRST outbound message, present a strict 3-bullet **Pre-Send Recap**:\n` +
-                `     - **Peer:** <peer_name>\n` +
-                `     - **Context:** 1-sentence summary of the bug/hypothesis and local proof\n` +
-                `     - **First Ask:** Exact log, env var, or code check requested from the peer\n` +
-                `     Ask: "Send this to <peer_name>? (y/n)"\n` +
-                `     Wait for confirmation. Once confirmed, call \`walkie_session_start\` with \`peer\`, then \`walkie_inbox(thread_id=..., wait_sec=25)\`, and continue debugging without nagging on subsequent turns.\n` +
+                `     Check the conversation for bug context (or ask 1 brief question for symptom + repro steps if the chat is blank).\n` +
+                `     • **Multi-bug disambiguation:** If 2+ bugs/issues are discussed in the conversation, list them (\`Bug A\`, \`Bug B\`, …) and ask the user which bug(s) to scope BEFORE drafting \`INTRO\`. Wait for their selection before proceeding.\n` +
+                `     • Check local files if needed so you have concrete proof for the scoped bug(s).\n` +
+                `     • Call \`walkie_session_start\` with \`mode: "preview"\` (the default) and \`scope\`/\`selected_bugs\` if scoped, to produce the **Pre-Send Recap**:\n` +
+                `       - **Peer:** <peer_name>\n` +
+                `       - **Scope / Selected Bug(s):** <scoped bug label(s) or topic>\n` +
+                `       - **Context:** 1-sentence summary of the bug/hypothesis and local proof\n` +
+                `       - **First Ask:** Exact log, env var, or code check requested from the peer\n` +
+                `     • Present the Pre-Send Recap to the user and ask: "Send this to <peer_name>? (y/n)"\n` +
+                `     • **Recap gate:** NEVER call \`walkie_session_start\` with \`mode: "send"\` until after presenting the Pre-Send Recap and receiving explicit user \`y\`/\`n\` confirmation. Once confirmed, call \`walkie_session_start\` with \`mode: "send"\` and \`peer\`, then \`walkie_inbox(thread_id=..., wait_sec=25)\`, and continue debugging without nagging on subsequent turns.\n` +
                 memoryContext,
             },
           },
@@ -885,6 +970,11 @@ export async function startMcpServer(): Promise<void> {
     },
   );
 
+  return server;
+}
+
+export async function startMcpServer(): Promise<void> {
+  const server = createMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error(`agent-walkie MCP server running (repo: ${REPO_PATH}, version: ${APP_VERSION})`);

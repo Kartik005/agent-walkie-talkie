@@ -21,7 +21,7 @@ interface TurnEntry {
   timestamp: string;
 }
 
-const CTO_PACK_FILES = ["STATE.md", "DECISIONS.md", "MAP.md", "HANDOFF.md"] as const;
+const CTO_PACK_FILES = ["CTO.md", "ROADMAP.md", "STATE.md", "DECISIONS.md", "MAP.md"] as const;
 const MAX_GIT_LINES = 40;
 const MAX_GIT_CHARS = 4000;
 

@@ -1,22 +1,21 @@
-# Project State (`feat/v1.3` — Slice 1 + Slice 2 Complete)
+# Project State (`feat/v1.3` — Pre-`0.3.0` Milestone B2)
 
-- **Branch / Base:** `feat/v1.3` (Slice 1 `405647b`, CTO pack `206a9f5`, Pass 2A `e0299a5`, Pass 2B + 2C complete) on top of `v1.2.0` (`e8ec100`).
-- **Verified Tests:** `npm test` passes **51/51** across 7 suites (`v1.2`, `v1.3`, `memory`, `brief`, `scrubber`, `security`, `stop-hook`) using `WALKIE_REGISTRY_DIR` test isolation.
-- **Note:** Only `STATE.md`, `DECISIONS.md`, `MAP.md`, `HANDOFF.md`, and root `SECURITY.md` reflect current `feat/v1.3`; `README.md`, `ARCHITECTURE.md`, and `00-BASE.md`..`02-STATE.md` await the dedicated doc pass.
+- **Branch / Base:** `feat/v1.3` (Slice 1 `405647b`, Slice 2 `e0299a5`–`c36a3c7`, Milestone A & B1 complete) on top of `v1.2.0` (`e8ec100`).
+- **Verified Tests:** `npm test` passes **52/52** across **6** TAP suites (`7` test files: `v1.2`, `v1.3`, `memory`, `brief`, `scrubber`, `security`, `stop-hook`) using `WALKIE_REGISTRY_DIR` isolation.
+- **Docs & KT Consolidation:** `README.md` (`233` lines; Security `22` lines), `ARCHITECTURE.md`, `SECURITY.md`, and `SKILL.md` are synced; legacy `00-BASE.md`..`02-STATE.md` and `HANDOFF.md` retired; `docs/kt/` locked to `CTO.md`, `ROADMAP.md`, `STATE.md`, `DECISIONS.md`, `MAP.md`.
 
-## Shipped in Slice 1 (`405647b`, `206a9f5`)
-- **Zero-token wait & registry locking:** Per-thread monotonic `seq`, `GET /local/events`, `walkie watch --thread <id>`, 200-event retention cap, 2-empty-poll `polling_budget_hint`, `{pid, token}` lockfile (`registry.ts`) keyed by `(repo_root, data_dir)`.
-- **Routing, visibility & CTO brief:** Duplicate `peer_name` disambiguation (`name@host`) + `409`, `UNREAD` preservation, `500` retryability + `last_error`, 50-item `dirty_files` cap, portable `walkie init` (Claude/Copilot/Antigravity), `walkie brief`.
+## Shipped in Slice 1 & 2 (`v1.3`)
+- **Zero-token wait & registry locking:** Per-thread monotonic `seq`, `GET /local/events`, `walkie watch --thread <id>`, 200-event retention cap, 2-empty-poll `polling_budget_hint`, `{pid, token}` lockfile (`registry.ts`).
+- **Routing & visibility:** Duplicate `peer_name` disambiguation (`name@host`) + `409`, `UNREAD` preservation, `500` retryability + `last_error`, 50-item `dirty_files` cap, portable `walkie init`, `walkie brief`.
+- **WT-01/02/03/06/11 & Claude `Stop` Hook:** `<dataDir>/local-secret` (`0600` POSIX) + `Host`/`Origin`/proxy guards; `publicUrl` `X-Walkie-Token` + `https://`; pinned `thread.peer_url` + `redirect: "error"`; `<untrusted_peer_message>` fencing + 404 on unknown `thread_id`; scrubber fixes; dials removed; `Stop` timeout `210`s (`180`s wait) with `stop_hook_active` guard.
 
-## Shipped in Slice 2 (Pass 2A / 2B / 2C)
-- **WT-01 Control & Remote Auth (`auth.ts`, `server.ts`):** `<dataDir>/local-secret` (`0600` POSIX) + `crypto.timingSafeEqual`; loopback-only, proxy-header, `Host`, `Origin`/`Referer`, and JSON `Content-Type` enforcement; `publicUrl` requires `X-Walkie-Token` even over loopback, rejects non-`https://` (unless loopback), and blocks `x-forwarded-proto: http`.
-- **WT-02 Pinning & SSRF (`store.ts`, `server.ts`):** `thread.peer_url` bound once on handshake/creation (conflicting `callback_url` ignored); `sessionToken` fallback dropped from `tokenResolver`; `redirect: "error"` on all outbound `fetch` calls.
-- **WT-03 Fencing (`mcp/server.ts`, `hook.ts`):** `<untrusted_peer_message>` fencing across `walkie_status`, `walkie_inbox`, `walkie_live_arm collect` (nested tags escaped); hallucinated `thread_id` returns `404` across send/inbox/watch; count-only hooks and safe 404/409 errors.
-- **WT-06 & WT-11 (`scrubber.ts`, `schema.ts`, `config.ts`):** Prefixed `.env` keys, horizontal separator guard, quoted space values, last-`@` URIs, `github_pat_`, live `isAlreadyRedacted`; removed all 4 advisory 1–10 dials.
-- **Claude `Stop` Continuation (`hook.ts`, `init.ts`):** `.claude/settings.json` `Stop` timeout `210`s; zero-latency fast exit when offline or no active threads; `/local/events` wait up to `180`s; `<dataDir>/stop-hook-state.json` `stop_hook_active` loop guard; root `SECURITY.md`.
+## Shipped in Milestone A & B1 (+ Live Capture)
+- **Live 4-Turn Session (`thr_41e2d7bb`):** Verified `order-api` ↔ `invoice-svc` (`INTRO` -> `EVIDENCE` -> `PROPOSE_RESOLVE` -> `CONFIRM_RESOLVE` in `14`s via `walkie watch`).
+- **Milestone A (`mcp/server.ts`, `SKILL.md`, `v1.3.test.ts`):** Added `mode: z.enum(["preview", "send"]).default("preview")`, `scope`, and `selected_bugs` to `walkie_session_start` (still 6 tools); `preview` performs 0 `/local/send` calls and returns a 4-field Pre-Send Recap + stop instruction; aligned `/walkie` and `SKILL.md` with multi-bug scoping (`Bug A`, `Bug B`, …) and `y`/`n` confirmation gate.
+- **Milestone B1 (`README.md`) & `brief.ts`:** Applied Q1–Q8 + preview-gate alignment in `README.md`; wired `CTO.md` + `ROADMAP.md` into `walkie brief`.
 
 ## Immediate Next Step
-- Live **Hydrogen ↔ Copilot** session capture -> dedicated `README.md` / `ARCHITECTURE.md` / `00-BASE`..`02-STATE` doc pass -> publish `0.3.0` on npm.
+- 2-bug conversation eval -> Milestone C (`npm pack --dry-run`, merge `feat/v1.3` -> `main`, tag `v0.3.0`, `npm publish`, `npx` smoke test).
 
 ## Deferred to `0.4.0` / `v1.4`
-- Single-use join tokens (`WT-24`), exact-payload human approval (`WT-21`/`WT-27`), receive-side turn/thread budgets (`WT-28`), `peer_id`-bound resolve (`WT-29`), `LIVE_ARM` `log_path` allowlists (`WT-31`), E2E/relay transport (`WT-50`), `audit.ts` v2 (`WT-53`).
+- UDS/Named Pipe control (`WT-01`), single-use join tokens (`WT-24`), `walkie approve` (`WT-21`/`WT-27`), receive-side budgets (`WT-28`), `peer_id`-bound resolve (`WT-29`), `LIVE_ARM` allowlists/`traceparent` (`WT-31`), `audit.ts` v2 (`WT-53`), BYO transport (`WT-50`).

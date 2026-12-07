@@ -18,10 +18,11 @@ test("buildBrief assembles CTO pack, git tree, and fenced thread turns on a temp
 
     const ktDir = path.join(repo, "docs", "kt");
     mkdirSync(ktDir, { recursive: true });
+    writeFileSync(path.join(ktDir, "CTO.md"), "# CTO\nmanual\n", "utf8");
+    writeFileSync(path.join(ktDir, "ROADMAP.md"), "# Roadmap\nnext\n", "utf8");
     writeFileSync(path.join(ktDir, "STATE.md"), "# State\nok\n", "utf8");
     writeFileSync(path.join(ktDir, "DECISIONS.md"), "# Decisions\nadr\n", "utf8");
     writeFileSync(path.join(ktDir, "MAP.md"), "# Map\nmodules\n", "utf8");
-    writeFileSync(path.join(ktDir, "HANDOFF.md"), "# Handoff\nnext\n", "utf8");
 
     writeFileSync(path.join(repo, "tracked.txt"), "one\n", "utf8");
     execFileSync("git", ["add", "tracked.txt"], { cwd: repo, stdio: "ignore" });
@@ -61,8 +62,12 @@ test("buildBrief assembles CTO pack, git tree, and fenced thread turns on a temp
 
     const out = buildBrief({ repoRoot: repo, threadId: "thr_demo", last: 1 });
     assert.match(out, /# Walkie CTO Brief —/);
+    assert.match(out, /## docs\/kt\/CTO\.md[\s\S]*# CTO/);
+    assert.match(out, /## docs\/kt\/ROADMAP\.md[\s\S]*# Roadmap/);
     assert.match(out, /## docs\/kt\/STATE\.md[\s\S]*# State/);
-    assert.match(out, /## docs\/kt\/HANDOFF\.md[\s\S]*# Handoff/);
+    assert.ok(out.indexOf("## docs/kt/CTO.md") < out.indexOf("## docs/kt/ROADMAP.md"));
+    assert.ok(out.indexOf("## docs/kt/ROADMAP.md") < out.indexOf("## docs/kt/STATE.md"));
+    assert.match(out, /## docs\/kt\/MAP\.md[\s\S]*# Map/);
     assert.match(out, /## Git Working Tree/);
     assert.match(out, /tracked\.txt/);
     assert.match(out, /## Thread thr_demo \(last 1 turns\)/);
@@ -82,9 +87,10 @@ test("buildBrief handles missing docs/kt files and --no-git cleanly", () => {
     const out = buildBrief({ repoRoot: repo, noGit: true, threadId: "thr_none" });
     assert.match(out, /Branch: \(skipped\) \| HEAD: \(skipped\)/);
     assert.match(out, /# Only State/);
+    assert.match(out, /_Missing: docs\/kt\/CTO\.md \(skipped\)_/);
+    assert.match(out, /_Missing: docs\/kt\/ROADMAP\.md \(skipped\)_/);
     assert.match(out, /_Missing: docs\/kt\/DECISIONS\.md \(skipped\)_/);
     assert.match(out, /_Missing: docs\/kt\/MAP\.md \(skipped\)_/);
-    assert.match(out, /_Missing: docs\/kt\/HANDOFF\.md \(skipped\)_/);
     assert.doesNotMatch(out, /## Git Working Tree/);
     assert.match(out, /_No local turns found for thread thr_none\._/);
 
@@ -104,10 +110,10 @@ test("buildBrief handles missing docs/kt files and --no-git cleanly", () => {
 
 test("repo docs/kt CTO handoff files stay within strict line limits", () => {
   const limits: Array<[string, number]> = [
+    ["ROADMAP.md", 60],
     ["STATE.md", 50],
     ["DECISIONS.md", 80],
     ["MAP.md", 70],
-    ["HANDOFF.md", 40],
   ];
   for (const [name, maxLines] of limits) {
     const content = readFileSync(path.resolve("docs", "kt", name), "utf8");
