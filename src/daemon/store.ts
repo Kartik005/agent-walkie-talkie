@@ -11,10 +11,22 @@ import type { Envelope } from "../protocol/schema.js";
 import { appendAuditLog } from "./audit.js";
 
 export type InboxStatus = "UNREAD" | "CLAIMED" | "ANSWERED";
-export type OutboxStatus = "PENDING" | "SENT" | "FAILED";
+export type OutboxStatus = "PENDING" | "RETRYING" | "SENT" | "FAILED";
 export type ThreadStatus = "OPEN" | "PROPOSED_RESOLVE" | "RESOLVED" | "NEEDS_HUMAN";
 
 const CLAIM_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+export interface ThreadEvent {
+  seq: number;
+  kind: "message" | "status" | "delivery";
+  direction?: "IN" | "OUT";
+  intent?: Envelope["intent"];
+  message_id?: string;
+  delivery_status?: OutboxStatus;
+  last_error?: string;
+  thread_status?: ThreadStatus;
+  timestamp: string;
+}
 
 export interface InboxRecord {
   status: InboxStatus;
@@ -44,6 +56,8 @@ export interface ThreadRecord {
   max_turns: number;
   status: ThreadStatus;
   proposed_by?: string;
+  last_direction?: "IN" | "OUT";
+  seq?: number;
   updated_at: string;
 }
 
@@ -64,7 +78,9 @@ export class WalkieStore {
   private readonly inboxDir: string;
   private readonly outboxDir: string;
   private readonly threadsDir: string;
+  private readonly eventsDir: string;
   private readonly inFlight = new Set<string>();
+  private readonly eventListeners = new Set<(threadId: string, event: ThreadEvent) => void>();
   private retryTimer: NodeJS.Timeout | null = null;
   private tokenResolver?: (targetUrl: string) => string | undefined;
 
@@ -76,9 +92,11 @@ export class WalkieStore {
     this.inboxDir = path.join(dataDir, "inbox");
     this.outboxDir = path.join(dataDir, "outbox");
     this.threadsDir = path.join(dataDir, "threads");
+    this.eventsDir = path.join(dataDir, "thread-events");
     mkdirSync(this.inboxDir, { recursive: true });
     mkdirSync(this.outboxDir, { recursive: true });
     mkdirSync(this.threadsDir, { recursive: true });
+    mkdirSync(this.eventsDir, { recursive: true });
   }
 
   setTokenResolver(resolver: (targetUrl: string) => string | undefined): void {
@@ -107,8 +125,52 @@ export class WalkieStore {
   }
 
   saveThread(thread: ThreadRecord): void {
+    const previous = this.getThread(thread.thread_id);
     thread.updated_at = new Date().toISOString();
+    thread.seq = previous?.seq ?? thread.seq ?? 0;
     this.writeJson(path.join(this.threadsDir, `${safeId(thread.thread_id)}.json`), thread);
+    if ((previous && previous.status !== thread.status) || (!previous && thread.status !== "OPEN")) {
+      const event = this.appendThreadEvent(thread.thread_id, {
+        kind: "status",
+        thread_status: thread.status,
+      });
+      thread.seq = event.seq;
+      thread.updated_at = event.timestamp;
+    }
+  }
+
+  onThreadEvent(listener: (threadId: string, event: ThreadEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  getThreadEvents(threadId: string, sinceSeq = 0): ThreadEvent[] {
+    const events = this.readJson<ThreadEvent[]>(
+      path.join(this.eventsDir, `${safeId(threadId)}.json`),
+    ) ?? [];
+    return events.filter((event) => event.seq > sinceSeq);
+  }
+
+  private appendThreadEvent(
+    threadId: string,
+    detail: Omit<ThreadEvent, "seq" | "timestamp">,
+  ): ThreadEvent {
+    const thread = this.getThread(threadId);
+    if (!thread) throw new Error(`Cannot append event for missing thread ${threadId}`);
+    const event: ThreadEvent = {
+      ...detail,
+      seq: (thread.seq ?? 0) + 1,
+      timestamp: new Date().toISOString(),
+    };
+    thread.seq = event.seq;
+    thread.updated_at = event.timestamp;
+    this.writeJson(path.join(this.threadsDir, `${safeId(threadId)}.json`), thread);
+    const eventsPath = path.join(this.eventsDir, `${safeId(threadId)}.json`);
+    const events = this.readJson<ThreadEvent[]>(eventsPath) ?? [];
+    events.push(event);
+    this.writeJson(eventsPath, events.slice(-200));
+    for (const listener of this.eventListeners) listener(threadId, event);
+    return event;
   }
 
   listThreads(): Array<ThreadRecord & { unread_count: number }> {
@@ -127,7 +189,11 @@ export class WalkieStore {
       .filter((f) => f.endsWith(".json"))
       .map((f) => this.readJson<ThreadRecord>(path.join(this.threadsDir, f)))
       .filter((t): t is ThreadRecord => t !== null)
-      .map((t) => ({ ...t, unread_count: unreadByThread.get(t.thread_id) ?? 0 }))
+      .map((t) => ({
+        ...t,
+        last_direction: t.last_direction ?? this.getThreadHistory(t.thread_id, 1).at(-1)?.direction,
+        unread_count: unreadByThread.get(t.thread_id) ?? 0,
+      }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
 
@@ -207,7 +273,10 @@ export class WalkieStore {
     return reverted;
   }
 
-  receiveIncoming(envelope: Envelope): { duplicate: boolean; record: InboxRecord } {
+  receiveIncoming(
+    envelope: Envelope,
+    authenticatedPeerUrl?: string,
+  ): { duplicate: boolean; record: InboxRecord } {
     const file = path.join(this.inboxDir, `${safeId(envelope.message_id)}.json`);
     const existing = this.readJson<InboxRecord>(file);
     if (existing) {
@@ -222,20 +291,27 @@ export class WalkieStore {
     this.writeJson(file, record);
     appendAuditLog(this.dataDir, "IN", envelope);
 
-    const thread = this.getThread(envelope.thread_id) ?? {
+    const storedThread = this.getThread(envelope.thread_id);
+    const thread = storedThread ?? {
       thread_id: envelope.thread_id,
       topic: envelope.topic,
-      peer_url: envelope.sender.callback_url,
+      peer_url: authenticatedPeerUrl,
       turn: 0,
       max_turns: envelope.max_turns,
       status: "OPEN" as ThreadStatus,
       updated_at: new Date().toISOString(),
     };
-    if (envelope.sender.callback_url) {
-      thread.peer_url = envelope.sender.callback_url;
-    }
     this.applyIntentToThread(thread, envelope);
+    thread.last_direction = "IN";
     this.saveThread(thread);
+    const messageEvent = this.appendThreadEvent(envelope.thread_id, {
+      kind: "message",
+      direction: "IN",
+      intent: envelope.intent,
+      message_id: envelope.message_id,
+    });
+    thread.seq = messageEvent.seq;
+    thread.updated_at = messageEvent.timestamp;
 
     return { duplicate: false, record };
   }
@@ -321,7 +397,7 @@ export class WalkieStore {
       const fullPath = path.join(this.inboxDir, f);
       const rec = this.readJson<InboxRecord>(fullPath);
       if (!rec) continue;
-      if (rec.envelope.thread_id === threadId && rec.status !== "ANSWERED") {
+      if (rec.envelope.thread_id === threadId && rec.status === "CLAIMED") {
         rec.status = "ANSWERED";
         rec.answered_at = now;
         this.writeJson(fullPath, rec);
@@ -348,8 +424,18 @@ export class WalkieStore {
     this.writeJson(file, record);
 
     this.applyIntentToThread(thread, envelope);
+    thread.last_direction = "OUT";
     this.saveThread(thread);
     this.markThreadAnswered(envelope.thread_id);
+    const event = this.appendThreadEvent(envelope.thread_id, {
+      kind: "delivery",
+      direction: "OUT",
+      intent: envelope.intent,
+      message_id: envelope.message_id,
+      delivery_status: record.status,
+    });
+    thread.seq = event.seq;
+    thread.updated_at = event.timestamp;
 
     // Kick off non-blocking delivery immediately
     void this.deliverFile(file);
@@ -374,10 +460,10 @@ export class WalkieStore {
       if (!rec) continue;
       if (messageId && rec.envelope.message_id !== messageId) continue;
       if (rec.status === "FAILED") {
-        rec.status = "PENDING";
         rec.attempts = 0;
         rec.next_retry_at = Date.now();
         rec.last_error = undefined;
+        this.updateDeliveryStatus(fullPath, rec, "PENDING");
         this.writeJson(fullPath, rec);
         void this.deliverFile(fullPath);
         count += 1;
@@ -394,7 +480,7 @@ export class WalkieStore {
       for (const f of files) {
         const fullPath = path.join(this.outboxDir, f);
         const rec = this.readJson<OutboxRecord>(fullPath);
-        if (rec && rec.status === "PENDING" && rec.next_retry_at <= now) {
+        if (rec && (rec.status === "PENDING" || rec.status === "RETRYING") && rec.next_retry_at <= now) {
           void this.deliverFile(fullPath);
         }
       }
@@ -411,10 +497,11 @@ export class WalkieStore {
   private async deliverFile(filePath: string): Promise<void> {
     if (this.inFlight.has(filePath)) return;
     const rec = this.readJson<OutboxRecord>(filePath);
-    if (!rec || rec.status !== "PENDING") return;
+    if (!rec || (rec.status !== "PENDING" && rec.status !== "RETRYING")) return;
 
     this.inFlight.add(filePath);
     try {
+      this.updateDeliveryStatus(filePath, rec, "RETRYING");
       const headers: Record<string, string> = {
         "content-type": "application/json",
         "ngrok-skip-browser-warning": "true",
@@ -428,6 +515,7 @@ export class WalkieStore {
         method: "POST",
         headers,
         body: JSON.stringify(rec.envelope),
+        redirect: "error",
         signal: AbortSignal.timeout(5000),
       });
 
@@ -440,9 +528,9 @@ export class WalkieStore {
           );
         }
 
-        rec.status = "SENT";
         rec.sent_at = new Date().toISOString();
         rec.last_error = undefined;
+        this.updateDeliveryStatus(filePath, rec, "SENT");
         this.writeJson(filePath, rec);
         appendAuditLog(this.dataDir, "OUT", rec.envelope);
         return;
@@ -451,9 +539,9 @@ export class WalkieStore {
       const bodyText = await res.text().catch(() => "");
       if (res.status >= 400 && res.status < 500) {
         // 4xx: fail fast, retrying won't fix a bad schema or auth error
-        rec.status = "FAILED";
         rec.attempts += 1;
         rec.last_error = `HTTP ${res.status}: ${bodyText.slice(0, 200)}`;
+        this.updateDeliveryStatus(filePath, rec, "FAILED");
         this.writeJson(filePath, rec);
         return;
       }
@@ -464,7 +552,7 @@ export class WalkieStore {
       rec.last_error = err instanceof Error ? err.message : String(err);
 
       if (rec.attempts >= rec.max_attempts) {
-        rec.status = "FAILED";
+        this.updateDeliveryStatus(filePath, rec, "FAILED");
       } else {
         // Exponential backoff: 1s -> 2s -> 4s -> 8s -> 16s
         const backoffMs = 1000 * Math.pow(2, rec.attempts - 1);
@@ -474,5 +562,23 @@ export class WalkieStore {
     } finally {
       this.inFlight.delete(filePath);
     }
+  }
+
+  private updateDeliveryStatus(
+    filePath: string,
+    record: OutboxRecord,
+    status: OutboxStatus,
+  ): void {
+    if (record.status === status) return;
+    record.status = status;
+    this.writeJson(filePath, record);
+    this.appendThreadEvent(record.envelope.thread_id, {
+      kind: "delivery",
+      direction: "OUT",
+      intent: record.envelope.intent,
+      message_id: record.envelope.message_id,
+      delivery_status: status,
+      ...(status === "FAILED" && record.last_error ? { last_error: record.last_error } : {}),
+    });
   }
 }

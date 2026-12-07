@@ -1,12 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { DEFAULT_MAX_TURNS, DialsSchema, type Dials } from "./protocol/schema.js";
+import { DEFAULT_MAX_TURNS } from "./protocol/schema.js";
 
 export interface WalkieConfig {
   port: number;
   maxTurns: number;
   memoryMode: MemoryMode;
-  defaultDials: Dials;
 }
 
 export type MemoryMode = "lazy" | "off" | "strict";
@@ -20,7 +19,6 @@ const CODE_DEFAULTS: WalkieConfig = {
   port: 6789,
   maxTurns: DEFAULT_MAX_TURNS,
   memoryMode: "lazy",
-  defaultDials: { disclosure: 4, trust: 4, autonomy: 4, instrumentation: 3 },
 };
 
 function warn(message: string): void {
@@ -66,7 +64,8 @@ export function loadConfig(options: LoadConfigOptions): WalkieConfig {
     }
   }
 
-  const allowed = new Set(["port", "developer", "service", "memory_mode", "max_turns", "default_dials"]);
+  // Accept and ignore legacy `dials` / `default_dials` keys gracefully without warning or crashing
+  const allowed = new Set(["port", "developer", "service", "memory_mode", "max_turns", "dials", "default_dials"]);
   for (const key of Object.keys(file)) {
     if (!allowed.has(key)) warn(`unknown key "${key}" ignored (${configPath})`);
   }
@@ -86,14 +85,7 @@ export function loadConfig(options: LoadConfigOptions): WalkieConfig {
   const envMemoryMode = process.env.WALKIE_MEMORY_MODE?.trim();
   if (envMemoryMode) memoryMode = parseMemoryMode(envMemoryMode, "WALKIE_MEMORY_MODE");
 
-  let defaultDials = CODE_DEFAULTS.defaultDials;
-  if (file.default_dials !== undefined) {
-    const parsed = DialsSchema.safeParse(file.default_dials);
-    if (!parsed.success) throw new Error(`Invalid default_dials: ${parsed.error.message}`);
-    defaultDials = parsed.data;
-  }
-
-  return { port, maxTurns, memoryMode, defaultDials };
+  return { port, maxTurns, memoryMode };
 }
 
 export function envPort(): number | undefined {

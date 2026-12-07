@@ -3,12 +3,25 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import test from "node:test";
+import test, { after } from "node:test";
 import type http from "node:http";
 import { envMaxTurns, envPort, loadConfig } from "../config.js";
 import { hasValidRemoteAuth, startDaemon } from "../daemon/server.js";
 import { findFreePort } from "../daemon/registry.js";
 import { scrubText } from "../protocol/scrubber.js";
+
+const previousRegistryDir = process.env.WALKIE_REGISTRY_DIR;
+const testRegistryDir = mkdtempSync(path.join(tmpdir(), "walkie-registry-v12-"));
+process.env.WALKIE_REGISTRY_DIR = testRegistryDir;
+after(() => {
+  if (previousRegistryDir === undefined) delete process.env.WALKIE_REGISTRY_DIR;
+  else process.env.WALKIE_REGISTRY_DIR = previousRegistryDir;
+  rmSync(testRegistryDir, { recursive: true, force: true });
+});
+
+function useRegistryDir(repo: string): void {
+  process.env.WALKIE_REGISTRY_DIR = path.join(repo, ".registry");
+}
 
 function waitListening(server: http.Server): Promise<void> {
   if (server.listening) return Promise.resolve();
@@ -30,11 +43,13 @@ async function stopTestDaemon(
 test("config precedence and known key resolution", () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-config-"));
   const dataDir = path.join(repo, ".walkie");
+  useRegistryDir(repo);
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(path.join(dataDir, "config.json"), JSON.stringify({
     port: 7100,
     max_turns: 9,
     memory_mode: "strict",
+    dials: { disclosure: 6 },
     default_dials: { disclosure: 6, trust: 5, autonomy: 7, instrumentation: 4 },
   }));
 
@@ -42,12 +57,6 @@ test("config precedence and known key resolution", () => {
   assert.equal(config.port, 7100);
   assert.equal(config.maxTurns, 9);
   assert.equal(config.memoryMode, "strict");
-  assert.deepEqual(config.defaultDials, {
-    disclosure: 6,
-    trust: 5,
-    autonomy: 7,
-    instrumentation: 4,
-  });
 
   process.env.WALKIE_PORT = "7200";
   process.env.WALKIE_MAX_TURNS = "12";
@@ -97,6 +106,7 @@ test("X-Walkie-Token is required and timing-safe matching rejects bad tokens", (
 
 test("unknown thread returns 404 and normal turn cap returns 409", async () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-server-"));
+  useRegistryDir(repo);
   const dataDir = path.join(repo, ".walkie");
   const port = await findFreePort(7800);
   const daemon = startDaemon({
@@ -110,7 +120,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
   try {
     const unknown = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: "thr_not_real",
         target_url: "http://127.0.0.1:9999",
@@ -124,7 +137,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
 
     const start = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "http://127.0.0.1:9999",
         repo_path: repo,
@@ -139,7 +155,10 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
 
     const capped = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: first.thread_id,
         topic: "cap-test",
@@ -156,6 +175,7 @@ test("unknown thread returns 404 and normal turn cap returns 409", async () => {
 
 test("SSRF allowlist blocks unregistered remote send targets", async () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-ssrf-"));
+  useRegistryDir(repo);
   const port = await findFreePort(7810);
   const daemon = startDaemon({
     port,
@@ -168,7 +188,10 @@ test("SSRF allowlist blocks unregistered remote send targets", async () => {
   try {
     const blocked = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "https://example.invalid",
         topic: "ssrf",
@@ -192,7 +215,10 @@ test("SSRF allowlist blocks unregistered remote send targets", async () => {
 
     const bound = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "https://peer.example",
         topic: "bound",
@@ -208,6 +234,7 @@ test("SSRF allowlist blocks unregistered remote send targets", async () => {
 
 test("proxy header spoofing rejects local control and shutdown routes", async () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-proxy-"));
+  useRegistryDir(repo);
   const port = await findFreePort(7820);
   const daemon = startDaemon({
     port,
@@ -239,6 +266,7 @@ test("proxy header spoofing rejects local control and shutdown routes", async ()
 
 test("/message rejects payloads exceeding 64 KB", async () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-cap-"));
+  useRegistryDir(repo);
   const port = await findFreePort(7830);
   const daemon = startDaemon({
     port,
@@ -290,6 +318,7 @@ test("scrubber redacts secret classes without mangling git SHAs", () => {
 
 test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
   const repo = mkdtempSync(path.join(tmpdir(), "walkie-bypass-"));
+  useRegistryDir(repo);
   const port = await findFreePort(7840);
   const daemon = startDaemon({
     port,
@@ -315,7 +344,6 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
       model: "test",
       effort: "medium",
       git_sha: "0123456789abcdef0123456789abcdef01234567",
-      dials: { disclosure: 4, trust: 4, autonomy: 4, instrumentation: 3 },
       callback_url: "http://127.0.0.1:9999",
     },
     freshness: { mode: "git_verified", files_checked: [] },
@@ -333,7 +361,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const confirm = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: confirmThread,
         topic: "bypass",
@@ -346,7 +377,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const needsHumanStart = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         target_url: "http://127.0.0.1:9999",
         topic: "human",
@@ -360,7 +394,10 @@ test("CONFIRM_RESOLVE and NEEDS_HUMAN bypass max_turns", async () => {
 
     const needsHuman = await fetch(`http://127.0.0.1:${port}/local/send`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-walkie-local-secret": daemon.localSecret,
+      },
       body: JSON.stringify({
         thread_id: needsHumanFirst.thread_id,
         topic: "human",

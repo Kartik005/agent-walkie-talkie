@@ -78,6 +78,7 @@ async function pollNgrokApi(port: number, deadlineMs: number): Promise<string> {
   while (Date.now() < deadlineMs) {
     try {
       const res = await fetch("http://127.0.0.1:4040/api/tunnels", {
+        redirect: "error",
         signal: AbortSignal.timeout(1000),
       });
       if (res.ok) {

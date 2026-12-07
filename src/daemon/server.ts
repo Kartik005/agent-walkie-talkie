@@ -1,11 +1,17 @@
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import path from "node:path";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import {
+  ensureLocalSecret,
+  hasValidRemoteAuth,
+  isLocalClient,
+  validateLocalControl,
+  validatePublicUrl,
+} from "./auth.js";
 import { LiveLogWatcher } from "./live.js";
 import { checkFreshness, MemoryError, updateMemory } from "./memory.js";
 import {
-  DialsSchema,
   EnvelopeSchema,
   HandshakeRequestSchema,
   LocalConnectRequestSchema,
@@ -46,17 +52,7 @@ export function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-function safeTokenMatch(expected: string, actual: string): boolean {
-  const a = Buffer.from(expected, "utf8");
-  const b = Buffer.from(actual, "utf8");
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
-}
-
-export function hasValidRemoteAuth(sessionToken: string | undefined, headerToken: string): boolean {
-  if (!sessionToken || !headerToken) return false;
-  return safeTokenMatch(sessionToken, headerToken);
-}
+export { hasValidRemoteAuth };
 
 function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -85,7 +81,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
         const raw = Buffer.concat(chunks).toString("utf8");
         resolve(raw ? JSON.parse(raw) : {});
       } catch {
-        reject(new Error("Invalid JSON body"));
+        reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 }));
       }
     });
 
@@ -96,14 +92,6 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(payload, null, 2));
-}
-
-function isLocalClient(req: http.IncomingMessage): boolean {
-  if (req.headers["x-forwarded-for"] || req.headers["cf-connecting-ip"]) {
-    return false;
-  }
-  const addr = req.socket.remoteAddress ?? "";
-  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 }
 
 export interface DaemonOptions {
@@ -121,6 +109,7 @@ export interface DaemonHandle {
   server: http.Server;
   port: number;
   service: string;
+  localSecret: string;
   setPublicUrl: (url: string) => void;
   registerPeer: (peer: { url: string; token?: string; label?: string }) => void;
   close: () => Promise<void>;
@@ -130,6 +119,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
   if (opts.publicUrl?.trim() && !opts.token?.trim()) {
     throw new Error("Refusing to start remote daemon: --public-url requires a non-empty --token.");
   }
+  const localSecret = ensureLocalSecret(opts.dataDir);
   const liveWatcher = new LiveLogWatcher();
   const inboxEvents = new EventEmitter();
   const connectedPeers = new Map<string, ConnectedPeer>();
@@ -140,7 +130,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
   const bindHost = opts.host ?? "127.0.0.1";
 
   let sessionToken = opts.token?.trim() || undefined;
-  let publicUrl = opts.publicUrl ? normalizeUrl(opts.publicUrl) : undefined;
+  let publicUrl = opts.publicUrl?.trim() ? validatePublicUrl(opts.publicUrl) : undefined;
   const getCallbackUrl = () => publicUrl ?? `http://127.0.0.1:${opts.port}`;
 
   const registerPeer = (peer: { url: string; token?: string; label?: string }) => {
@@ -158,11 +148,10 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     tokenResolver: (targetUrl) => {
       const normalized = normalizeUrl(targetUrl);
       const peer = connectedPeers.get(normalized);
-      if (peer?.token) return peer.token;
-      if (!isLoopbackUrl(normalized)) return sessionToken;
-      return undefined;
+      return peer?.token;
     },
   });
+  store.onThreadEvent((threadId, event) => inboxEvents.emit("thread-event", threadId, event));
   store.startOutboxWorker();
 
   async function listAvailablePeers() {
@@ -184,13 +173,36 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       }))
       .filter((p) => !seenUrls.has(p.url));
 
-    return [...remote, ...siblings];
+    const peers = [...remote, ...siblings];
+    const nameCounts = new Map<string, number>();
+    for (const peer of peers) {
+      const key = peer.peer_name.toLowerCase();
+      nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+    }
+    return peers.map((peer) => {
+      const originalPeerName = peer.peer_name;
+      return {
+        ...peer,
+        original_peer_name: originalPeerName,
+        peer_name:
+          (nameCounts.get(originalPeerName.toLowerCase()) ?? 0) > 1
+            ? `${originalPeerName}@${new URL(peer.url).host}`
+            : originalPeerName,
+      };
+    });
   }
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${opts.port}`);
 
     try {
+      const forwardedProto = Array.isArray(req.headers["x-forwarded-proto"])
+        ? req.headers["x-forwarded-proto"][0]
+        : req.headers["x-forwarded-proto"];
+      if (publicUrl?.startsWith("https://") && forwardedProto?.trim().toLowerCase() === "http") {
+        return sendJson(res, 403, { error: "Plain HTTP is rejected for HTTPS public endpoints" });
+      }
+
       // 1. Health check (used by walkie mcp for version/config/repo drift checks)
       if (req.method === "GET" && url.pathname === "/health") {
         if (!isLocalClient(req)) {
@@ -211,8 +223,9 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 1b. Graceful loopback-only shutdown
       if (req.method === "POST" && url.pathname === "/_shutdown") {
-        if (!isLocalClient(req)) {
-          return sendJson(res, 403, { error: "Shutdown is loopback-only" });
+        const authCheck = validateLocalControl(req, localSecret, opts.port);
+        if (!authCheck.ok) {
+          return sendJson(res, authCheck.status, { error: authCheck.error });
         }
         sendJson(res, 200, { shutting_down: true });
         setImmediate(() => {
@@ -223,7 +236,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 1c. Mutual peer handshake (called by `walkie join`)
       if (req.method === "POST" && url.pathname === "/handshake") {
-        if (!isLocalClient(req)) {
+        if (!isLocalClient(req) || Boolean(publicUrl)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
           if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
@@ -251,7 +264,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 2. Peer-to-peer async receiver
       if (req.method === "POST" && url.pathname === "/message") {
-        if (!isLocalClient(req)) {
+        if (!isLocalClient(req) || Boolean(publicUrl)) {
           const headerToken = String(req.headers["x-walkie-token"] ?? "");
           if (!hasValidRemoteAuth(sessionToken, headerToken)) {
             return sendJson(res, 401, { error: "Unauthorized: invalid or missing X-Walkie-Token" });
@@ -264,7 +277,19 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           return sendJson(res, 400, { error: "Invalid envelope", issues: parsed.error.issues });
         }
 
-        const { duplicate } = store.receiveIncoming(parsed.data);
+        const rawCallback = parsed.data.sender.callback_url
+          ? normalizeUrl(parsed.data.sender.callback_url)
+          : undefined;
+        let authenticatedPeerUrl: string | undefined;
+        if (rawCallback && connectedPeers.has(rawCallback)) {
+          authenticatedPeerUrl = rawCallback;
+        } else if (isLocalClient(req) && !publicUrl && rawCallback && isLoopbackUrl(rawCallback)) {
+          authenticatedPeerUrl = rawCallback;
+        } else if (connectedPeers.size === 1) {
+          authenticatedPeerUrl = Array.from(connectedPeers.keys())[0];
+        }
+
+        const { duplicate } = store.receiveIncoming(parsed.data, authenticatedPeerUrl);
         if (!duplicate) {
           inboxEvents.emit("incoming", parsed.data.thread_id);
         }
@@ -279,14 +304,21 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       }
 
       // --- Local-only control plane (blocked over tunnels) ---
-      if (url.pathname.startsWith("/local/") && !isLocalClient(req)) {
-        return sendJson(res, 403, { error: "Local control endpoints are loopback-only" });
+      if (url.pathname.startsWith("/local/")) {
+        const authCheck = validateLocalControl(req, localSecret, opts.port);
+        if (!authCheck.ok) {
+          return sendJson(res, authCheck.status, { error: authCheck.error });
+        }
       }
 
       // 2a. Agent-safe status summary (logical peer names only; zero tokens or remote URLs)
       if (req.method === "GET" && url.pathname === "/local/status") {
         const allPeers = await listAvailablePeers();
-        const threads = store.listThreads().map(({ peer_url: _omit, ...rest }) => rest);
+        const connectedUrls = new Set(allPeers.map((peer) => normalizeUrl(peer.url)));
+        const threads = store.listThreads().map(({ peer_url, ...rest }) => ({
+          ...rest,
+          peer_online: peer_url ? connectedUrls.has(normalizeUrl(peer_url)) : false,
+        }));
         return sendJson(res, 200, {
           ok: true,
           service: serviceName,
@@ -301,6 +333,15 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           })),
           pending_inbox: store.peekPendingSummary(),
           active_threads: threads,
+          outbox_delivery: store.listOutbox()
+            .filter((item) => item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED")
+            .map(({ envelope, status, attempts, last_error }) => ({
+              thread_id: envelope.thread_id,
+              message_id: envelope.message_id,
+              status,
+              attempts,
+              last_error: last_error ?? null,
+            })),
         });
       }
 
@@ -368,13 +409,13 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           if (!existingThread) {
             const active = store.listThreads().map((t) => ({
               thread_id: t.thread_id,
-              topic: t.topic,
               status: t.status,
               turn: t.turn,
               max_turns: t.max_turns,
             }));
             return sendJson(res, 404, {
               error: `Unknown thread_id "${input.thread_id}". Do not invent thread IDs; omit thread_id only when starting a brand-new session.`,
+              active_count: active.length,
               active_threads: active,
             });
           }
@@ -386,7 +427,18 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
         if (input.peer) {
           const wanted = input.peer.trim().toLowerCase();
-          const matched = allPeers.find((p) => p.peer_name.toLowerCase() === wanted);
+          const matches = allPeers.filter(
+            (p) =>
+              p.peer_name.toLowerCase() === wanted ||
+              p.original_peer_name.toLowerCase() === wanted,
+          );
+          if (matches.length > 1) {
+            return sendJson(res, 409, {
+              error: `Peer name "${input.peer}" is ambiguous. Use one of the disambiguated names.`,
+              available_peers: allPeers.map((p) => ({ peer_name: p.peer_name, mode: p.mode })),
+            });
+          }
+          const matched = matches[0];
           if (!matched) {
             return sendJson(res, 404, {
               error: `Unknown peer "${input.peer}". Check walkie_status for available peers.`,
@@ -412,11 +464,10 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           });
         }
 
-        // SSRF guard: non-localhost targets must be registered via handshake/connect or already bound to this thread
+        // SSRF guard: non-localhost targets must be registered via handshake/connect
         const isAllowedTarget =
           isLoopbackUrl(resolvedUrl) ||
-          connectedPeers.has(resolvedUrl) ||
-          (existingThread?.peer_url && normalizeUrl(existingThread.peer_url) === resolvedUrl);
+          connectedPeers.has(resolvedUrl);
 
         if (!isAllowedTarget) {
           return sendJson(res, 403, {
@@ -441,11 +492,16 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           store.saveThread(thread);
           return sendJson(res, 409, {
             error: `Circuit breaker tripped: thread ${threadId} reached max_turns (${thread.max_turns}). Summarize findings and escalate with NEEDS_HUMAN.`,
-            thread,
+            thread: {
+              thread_id: thread.thread_id,
+              status: thread.status,
+              turn: thread.turn,
+              max_turns: thread.max_turns,
+            },
           });
         }
 
-        const repoPath = input.repo_path ?? repoRoot;
+        const repoPath = path.resolve(input.repo_path ?? repoRoot);
         const git = inspectGit(repoPath);
         const effectiveService =
           input.service === "local-service" ? serviceName : input.service;
@@ -480,7 +536,6 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
             effort: input.effort,
             git_sha: git.git_sha,
             dirty_files: git.dirty_files,
-            dials: DialsSchema.parse(input.dials ?? {}),
             callback_url: getCallbackUrl(),
           },
           freshness: input.freshness ?? { mode: "fresh_read", files_checked: [] },
@@ -503,7 +558,95 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
 
       // 4a. Read-only inbox summary for hooks
       if (req.method === "GET" && url.pathname === "/local/inbox/summary") {
-        return sendJson(res, 200, store.peekPendingSummary());
+        return sendJson(res, 200, {
+          local_peer_name: serviceName,
+          ...store.peekPendingSummary(),
+        });
+      }
+
+      // 4b. Sequence-based event stream used by zero-token wait clients
+      if (req.method === "GET" && url.pathname === "/local/events") {
+        const threadId = url.searchParams.get("thread_id");
+        const rawSince = url.searchParams.get("since_seq") ?? "0";
+        const rawTimeout = url.searchParams.get("timeout_sec") ?? "30";
+        const sinceSeq = Number(rawSince);
+        const timeoutSec = Number(rawTimeout);
+        if (!threadId || !Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+          return sendJson(res, 400, { error: "thread_id and non-negative integer since_seq are required" });
+        }
+        if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > 60) {
+          return sendJson(res, 400, { error: "timeout_sec must be an integer from 1 to 60" });
+        }
+        let thread = store.getThread(threadId);
+        if (!thread) return sendJson(res, 404, { error: `Unknown thread_id "${threadId}"` });
+        const peerIsAvailable = async (threadRecord: ThreadRecord) => {
+          const peerUrl = threadRecord.peer_url;
+          if (!peerUrl) return false;
+          return (await listAvailablePeers()).some(
+            (peer) => normalizeUrl(peer.url) === normalizeUrl(peerUrl),
+          );
+        };
+
+        const hasNewEvents = () => (thread?.seq ?? 0) > sinceSeq;
+        const terminal = () => thread?.status === "RESOLVED" || thread?.status === "NEEDS_HUMAN";
+        const peerOnline = terminal() || hasNewEvents() ? true : await peerIsAvailable(thread);
+        if (!hasNewEvents() && !terminal() && peerOnline) {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              unsubscribe();
+              res.off("close", onClose);
+              resolve();
+            };
+            const onEvent = (changedThreadId: string) => {
+              if (changedThreadId === threadId) finish();
+            };
+            const unsubscribe = store.onThreadEvent(onEvent);
+            const timer = setTimeout(finish, timeoutSec * 1000);
+            const onClose = () => finish();
+            res.on("close", onClose);
+            thread = store.getThread(threadId);
+            if (hasNewEvents() || terminal()) finish();
+          });
+        }
+        if (res.writableEnded || res.destroyed) return;
+        const currentThread = store.getThread(threadId);
+        if (!currentThread) return sendJson(res, 404, { error: `Unknown thread_id "${threadId}"` });
+        const events = store.getThreadEvents(threadId, sinceSeq);
+        const peerStillOnline =
+          currentThread.status === "RESOLVED" || currentThread.status === "NEEDS_HUMAN"
+            ? true
+            : await peerIsAvailable(currentThread);
+        const outboxDelivery = store.listOutbox()
+          .filter((item) =>
+            item.envelope.thread_id === threadId &&
+            (item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED"),
+          )
+          .map(({ envelope, status, attempts, last_error }) => ({
+            thread_id: envelope.thread_id,
+            message_id: envelope.message_id,
+            status,
+            attempts,
+            last_error: last_error ?? null,
+          }));
+        const nextAction =
+          currentThread.status === "RESOLVED"
+            ? "stop_resolved"
+            : currentThread.status === "NEEDS_HUMAN"
+              ? "stop_needs_human"
+              : peerStillOnline
+                ? "wait"
+                : "peer_offline";
+        return sendJson(res, 200, {
+          events,
+          outbox_delivery: outboxDelivery,
+          latest_seq: currentThread.seq ?? 0,
+          thread_status: currentThread.status,
+          next_action: nextAction,
+        });
       }
 
       // 4. Read inbox (supports event-driven wait_sec up to 25s + thread history/summary)
@@ -519,6 +662,18 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
         const waitSec = Number.isFinite(rawWait)
           ? Math.max(0, Math.min(MAX_WAIT_SEC, Math.floor(rawWait)))
           : 0;
+
+        if (threadId && !store.getThread(threadId)) {
+          return sendJson(res, 404, {
+            error: `Unknown thread_id "${threadId}". Do not invent thread IDs.`,
+            active_threads: store.listThreads().map((t) => ({
+              thread_id: t.thread_id,
+              status: t.status,
+              turn: t.turn,
+              max_turns: t.max_turns,
+            })),
+          });
+        }
 
         let messages = store.readInbox({ status: statusParam, threadId, limit });
         let timedOut = false;
@@ -561,9 +716,22 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
           count: messages.length,
           timed_out: timedOut,
           messages,
+          outbox_delivery: store.listOutbox()
+            .filter((item) =>
+              (item.status === "PENDING" || item.status === "RETRYING" || item.status === "FAILED") &&
+              (!threadId || item.envelope.thread_id === threadId),
+            )
+            .map(({ envelope, status, attempts, last_error }) => ({
+              thread_id: envelope.thread_id,
+              message_id: envelope.message_id,
+              status,
+              attempts,
+              last_error: last_error ?? null,
+            })),
         };
         if (threadId) {
           payload.thread_history = store.getThreadHistory(threadId, 10);
+          payload.thread_status = store.getThread(threadId)?.status;
         } else {
           payload.threads = store.listThreads().map(({ peer_url: _omit, ...rest }) => rest);
         }
@@ -657,7 +825,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Internal server error";
       const statusCode = (err as { statusCode?: number })?.statusCode;
-      return sendJson(res, statusCode ?? 400, {
+      return sendJson(res, statusCode ?? (err instanceof MemoryError ? err.statusCode : 500), {
         error: msg,
         ...(err instanceof MemoryError ? { code: err.code } : {}),
       });
@@ -683,6 +851,7 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
       peer_name: serviceName,
       port: opts.port,
       repo_root: repoRoot,
+      data_dir: path.resolve(opts.dataDir),
       pid: process.pid,
     });
     console.log(
@@ -694,8 +863,9 @@ export function startDaemon(opts: DaemonOptions): DaemonHandle {
     server,
     port: opts.port,
     service: serviceName,
+    localSecret,
     setPublicUrl: (nextUrl: string) => {
-      publicUrl = normalizeUrl(nextUrl);
+      publicUrl = validatePublicUrl(nextUrl);
     },
     registerPeer,
     close: () =>

@@ -1,169 +1,232 @@
 # agent-walkie-talkie
 
-Peer-to-peer walkie-talkie for coding agents (CLI: `walkie`).
+**A walkie-talkie for coding agents.** Your agent can read your code, but it cannot read another team's repo or running service—their agent can. Let the coding agent in your repo ask the agent in theirs for evidence and get `file:line` answers back without copying logs between chat windows.
 
-Connects two coding agents (Claude Code or GitHub Copilot) across repositories or machines to exchange structured `file:line` debugging turns over a local HTTP daemon (`127.0.0.1`, unauthenticated on loopback) and optional token-authenticated remote tunnels (`X-Walkie-Token`).
+## The problem
 
-`v1.1.0` (early release) · Node.js >= 20 · Tested manually on Windows PowerShell (no automated CI matrix yet) · MIT
-Not for: unattended autonomous code editing, multi-user team chat, or environments where payloads cannot pass through a tunnel provider or your agent's model provider.
+Your `order-api` starts getting HTTP `400` from `invoice-svc`, and you own only one side. Instead of relaying stack traces over Slack or a screen-share, `walkie` connects both coding agents in a bounded debugging thread:
 
-`walkie` spawns local processes (`cloudflared`/`ngrok`, `git`, detached daemons), binds a loopback HTTP port reachable by any local OS process, and routes peer messages into your coding agent's context. See [Security](#security).
+- **Proof-carrying claims:** Turns carry structured `file:line` or log evidence (`claims[]`), not vague guesses.
+- **Correlated log capture (`LIVE_ARM`):** One agent picks a correlation ID, the peer tails its own log for matching lines (`200` lines max), and sends back scrubbed excerpts.
+- **Two-sided close (`PROPOSE_RESOLVE` → `CONFIRM_RESOLVE`):** Checked by the daemon so a thread closes only when the *other* agent confirms the fix.
 
-## Install
+## Example session (abridged capture)
 
-From a local clone of this repository (requires Node.js 20+; remote sessions also need [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or `ngrok` on `PATH`):
+Abridged from a captured two-repo session (`thr_41e2d7bb`, `order-api` ↔ `invoice-svc`):
 
-```bash
-npm install && npm run build && npm link
+```text
+Thread thr_41e2d7bb (order-api <-> invoice-svc)
+
+Turn 1 [INTRO]            order-api -> invoice-svc
+  Summary: POST /v1/invoices failing with HTTP 400
+  Proof:   src/client.mjs claims
+
+Turn 2 [EVIDENCE]         invoice-svc -> order-api
+  Summary: Contract mismatch between caller payload and server check
+  Proof:   src/verify.mjs & src/server.mjs mismatch (envelope includes dirty_files)
+
+Turn 3 [PROPOSE_RESOLVE]  order-api -> invoice-svc
+  Summary: Verified endpoint locally after invoice-svc fix (no order-api changes needed)
+  Proof:   PASS: 201
+
+Turn 4 [CONFIRM_RESOLVE]  invoice-svc -> order-api (14 s later via walkie watch)
+  Status:  RESOLVED
 ```
 
-Initialize each target repository once (writes `.mcp.json`, `.walkie/config.json`, hooks, `SKILL.md`, and `.gitignore`):
+## When to use it (and when not)
 
-```bash
-cd /path/to/your-service
-walkie init --agent all --dev <your-handle> --service <service-name>
-```
+Use `walkie` when your agent needs answers or live logs from a repo, service, or machine it cannot inspect directly (vendor ↔ customer, OSS maintainer ↔ user, or separate service teams).
+
+| Scenario | Better choice | Why |
+|---|---|---|
+| Both repos on one machine, same owner | One agent (`--add-dir` / multi-root) | One context sees everything without a second daemon |
+| Quick one-off question | Copy-paste in Slack or email | Faster than initializing and pairing two repos |
+| Same owner, same trust boundary | Subagents in one session | No separate human approval gate is needed |
+| Static file reads only | Read-only MCP over a repo | No running service or `LIVE_ARM` log capture needed |
+| Two humans editing in one editor | Live Share / screen-sharing | Shared cursor rather than parallel agent evidence |
+| Separate owners or runtime environments | **`walkie`** | Each human keeps repo approval; agents trade proof |
+
+**Not for:** unattended autonomous code editing, multi-user team chat, or payloads that cannot pass through your agent's model provider or (in remote mode) a tunnel provider.
 
 ## Quick start
 
-### Remote pair debugging (two developers)
+**Prerequisites:** `Node.js >= 20`, a supported editor (Claude Code, GitHub Copilot, or Antigravity), plus [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or `ngrok` on `PATH` if using quick tunnels.
 
-1. **Host** starts a daemon and quick tunnel in Repo A:
-   ```bash
-   walkie host --service checkout-api
-   ```
-   Captured on Windows PowerShell (2026-12-02, temp `--data-dir` normalized to `.walkie`):
-   ```text
-   Walkie daemon (checkout-api) listening on [http://127.0.0.1:6789](http://127.0.0.1:6789) (data: .walkie, auth: token)
-   Starting quick tunnel (cloudflared -> ngrok)...
+### 1. Install and initialize both repos
 
-   Share this single command with your peer (paste in their terminal):
-     walkie join [https://kelkoo-les-addressing-dim.trycloudflare.com](https://kelkoo-les-addressing-dim.trycloudflare.com) --token wlk_75aa9d5a8e6e
+```bash
+npm install -g agent-walkie-talkie
+```
 
-   Waiting for peer to join... (Press Ctrl+C to stop)
-   ```
-2. **Joiner** pastes that line in Repo B. Both terminals confirm:
-   ```text
-   Connected to checkout-api. Run /walkie in your agent.
-   ```
-3. **Verify delivery** via `/walkie` in Claude Code or Copilot Chat (displays a 3-bullet `Peer` / `Context` / `First Ask` recap and waits for `y/n` before sending turn 1), or directly via CLI:
-   ```bash
-   walkie send --port 6789 --peer billing-service --topic tunnel-test --intent INTRO --summary "Testing live Cloudflare tunnel delivery"
-   ```
-   ```json
-   { "queued": true, "message_id": "msg_de1d2760-0a8", "thread_id": "thr_94727bae", "turn": 1, "redactions": 0 }
-   ```
-4. Press `Ctrl+C` in either terminal to stop the daemon, kill the tunnel, and discard ephemeral tokens.
+Or install from source: `git clone https://github.com/Kartik005/agent-walkie-talkie.git && cd agent-walkie-talkie && npm install && npm run build && npm link`.
 
-### Local multi-repo or git worktrees (one developer)
+Initialize each repo once (`order-api`/`alice` and `invoice-service`/`bob` below are replaceable example names):
 
-Open two `walkie init`-configured repos in your editor and run `/walkie`. Each `walkie mcp` process auto-spawns a detached loopback daemon and registers it in `~/.walkie/local-peers.json`. Verify discovery with `walkie status --port 6789` (returns `"connected": true` and sibling entries under `peers[]`).
+```bash
+cd path/to/order-api
+walkie init --agent all --dev alice --service order-api
+
+cd path/to/invoice-service
+walkie init --agent all --dev bob --service invoice-service
+```
+
+> [!NOTE]
+> **Antigravity multi-repo limitation:** Unlike workspace-scoped editors that read `.mcp.json`, Antigravity reads a single global `mcp_config.json`. Switching repos requires updating `WALKIE_REPO_PATH` (and `WALKIE_DATA_DIR` if customized) in that entry's `env`; dynamic workspace resolution is deferred post-0.3.0.
+
+Reload your editor windows and approve the `walkie` MCP server when prompted.
+
+### 2. Local two-repo mode (one machine, no tunnel)
+
+`walkie mcp` spawns the detached local daemon lazily on your first MCP tool call. Run `/walkie` in an agent first (or start `walkie daemon` manually) before checking `walkie status` or `walkie peers`.
+
+1. Open `order-api` and `invoice-service` in your editor.
+2. In `order-api`, run `/walkie`. If multiple bugs are in chat, pick one when prompted; otherwise review the 4-field Pre-Send Recap (`Peer`, `Scope / Selected Bug(s)`, `Context`, `First Ask`) from `walkie_session_start` (`mode: "preview"`) and reply `y` to send (`mode: "send"`).
+3. In `invoice-service`, run `/walkie` (or send a prompt so the inbox hook alerts your agent) to read and answer Turn 1.
+4. **Verified success:** `invoice-service` shows the incoming thread alert, both agents exchange turns, and both print a 4-part Resolution Summary on `CONFIRM_RESOLVE`.
+
+### 3. Remote pairing (two developers)
+
+**Path A — Quick tunnel (zero config via `cloudflared`, fallback `ngrok`):**
+
+```bash
+# Host (order-api)
+walkie host --service order-api
+```
+
+```text
+Starting quick tunnel (cloudflared -> ngrok)...
+
+Share this single command with your peer (paste in their terminal):
+  walkie join https://example-tunnel.trycloudflare.com --token wlk_EXAMPLE000000
+
+Waiting for peer to join... (Press Ctrl+C to stop)
+```
+
+Joiner (`invoice-service`) pastes the printed `walkie join` line in their terminal. Host prints `Connected to invoice-service. Run /walkie in your agent.` and Joiner prints `Connected to order-api. Run /walkie in your agent.`, then both run `/walkie` and confirm Turn 1 (`y`).
+
+**Path B — Bring your own HTTPS URL / private network (VPN or reverse proxy):**
+
+```bash
+# Host with your own HTTPS endpoint and shared token (or use `walkie daemon --public-url ... --token ...`)
+walkie host --public-url https://order-api.example.com --token wlk_EXAMPLE000000 --service order-api
+
+# Joiner with their own HTTPS endpoint
+walkie join https://order-api.example.com --token wlk_EXAMPLE000000 --public-url https://invoice-service.example.com --service invoice-service
+
+# Or attach a peer to an already-running local daemon
+walkie connect https://invoice-service.example.com --token wlk_EXAMPLE000000 --label invoice-service
+```
+
+Press `Ctrl+C` to stop a foreground `walkie host` or `walkie join` session (see [Side effects and undo](#side-effects-and-undo) to remove files or uninstall).
 
 ## How it works
 
-Each repository runs a thin stdio MCP shim (`walkie mcp`) talking to a local HTTP daemon on `127.0.0.1`. Remote pairs exchange envelopes over ephemeral tunnels; local repos talk directly over loopback. Every turn that enters an agent's context also reaches that agent's model provider:
+Each repo runs a `walkie mcp` stdio server backed by one detached `walkie` HTTP daemon per `(repo_root, data_dir)`. Six MCP tools power the session (`walkie_status`, `walkie_session_start`, `walkie_send`, `walkie_inbox`, `walkie_live_arm`, `walkie_memory_update`). `walkie_session_start` defaults to `mode: "preview"` to build the Pre-Send Recap without sending; after you confirm `y`, the agent calls `mode: "send"`, then waits via `walkie_inbox` (`25 s` max) and `walkie watch --thread thr_...` (or Claude's `Stop` hook up to `180 s` via `/local/events`).
 
-```text
-Dev A Agent <-> Model Provider A
-     | (stdio MCP: walkie mcp)
-Dev A Daemon (127.0.0.1:6789, regex scrubber + disk outbox)
-     | (HTTPS via cloudflared/ngrok tunnel, X-Walkie-Token; or 127.0.0.1 locally)
-Dev B Daemon (127.0.0.1:6790, 64 KB cap + <untrusted_peer_message> fence)
-     | (stdio MCP: walkie mcp)
-Dev B Agent <-> Model Provider B
+```mermaid
+sequenceDiagram
+  participant DevA as Developer A + Agent A
+  participant DaemonA as Daemon A
+  participant Tunnel as Tunnel / Loopback
+  participant DaemonB as Daemon B
+  participant DevB as Developer B + Agent B
+
+  DevA->>DevA: /walkie -> scope bug -> walkie_session_start (mode="preview") -> y/n
+  DevA->>DaemonA: walkie_session_start (mode="send", INTRO, turn 1/16)
+  DaemonA->>Tunnel: POST /message (X-Walkie-Token if remote)
+  Tunnel->>DaemonB: Deliver envelope (<= 64 KB)
+  DevB->>DaemonB: Hook alert / walkie_inbox (<untrusted_peer_message>)
+  DevB->>DaemonB: walkie_send (EVIDENCE / LIVE_ARM / PROPOSE_RESOLVE)
+  DaemonB->>DaemonA: Deliver reply -> wakes Stop hook or walkie watch
+  DevA->>DaemonA: walkie_send (CONFIRM_RESOLVE) -> RESOLVED
 ```
 
-| Part | File | Role |
-|---|---|---|
-| HTTP daemon & guards | `src/daemon/server.ts` | Loopback control routes, conditional token auth, SSRF check, `/handshake`, `/message` |
-| Tunnel launcher | `src/daemon/tunnel.ts` | Spawns `cloudflared` (fallback `ngrok`) and parses tunnel URL |
-| Local peer registry | `src/daemon/registry.ts` | Reads/writes `~/.walkie/local-peers.json` (`0600` on macOS/Linux) |
-| Outbound scrubber | `src/protocol/scrubber.ts` | Replaces concrete secret patterns with `[REDACTED:<type>]` |
-| MCP server & prompt | `src/mcp/server.ts` | Exposes 6 MCP tools, `/walkie` prompt, and auto-spawn logic |
+## What leaves your machine
 
-Full protocol and lifecycle details live in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+- **Localhost mode:** Envelopes stay on `127.0.0.1`, but tool outputs enter each agent's context and leave to its model provider.
+- **Remote mode:** `Agent A -> Daemon A -> Cloudflare/ngrok tunnel (TLS terminated by tunnel provider) -> Daemon B -> Agent B -> Model Provider B`.
+- **Envelope metadata:** Every turn includes `agent_id`, `service`, `branch`, `git_sha`, `dirty_files` (up to `50` untracked/modified paths plus an omitted-count marker), `model`, `effort`, and `sender.callback_url`. Repo memory (`.walkie/` `service-card` and `lessons`) stays local and is never sent to peers.
+
+## Security summary
+
+**Enforced by the daemon/code:**
+- **Loopback control auth:** Every `/local/*` and `/_shutdown` request requires loopback source, no proxy headers, valid loopback `Host`/`Origin`/`Referer`, `application/json` on `POST`/`PUT`, and `X-Walkie-Local-Secret` checked via `timingSafeEqual` against `.walkie/local-secret`.
+- **Remote auth:** Non-loopback `/handshake` and `/message` (and any hosted `--public-url`) fail closed on `X-Walkie-Token` (`timingSafeEqual`), require `https://` for non-loopback `--public-url`, and reject `x-forwarded-proto: http` (`403`).
+- **Pinning & SSRF guard:** Incoming `/message` pins `ThreadRecord.peer_url` from authenticated peers on thread creation; forged `sender.callback_url` values cannot rebind it. Outgoing `/local/send` rejects unregistered non-loopback URLs (`403`) and disables HTTP redirects.
+- **Caps & gate:** Request bodies cap at `64 KB (65,536 bytes)`; `walkie_session_start` defaults to `mode: "preview"` (0 `/local/send` calls until `mode: "send"`). Sender `max_turns` defaults to `16` (`CONFIRM_RESOLVE` and `NEEDS_HUMAN` exempt); `CONFIRM_RESOLVE` requires a different `agent_id` than the proposer. `~/.walkie/local-peers.json` stores zero secrets.
+
+**Asked of the agent (prompt guidance):**
+- **Untrusted peer fence:** `walkie_status`, `walkie_inbox`, and `walkie_live_arm` (`collect`) wrap peer/captured text in `<untrusted_peer_message>` with embedded tags escaped and a `SECURITY NOTICE` telling the agent not to execute commands or read secrets from peer text.
+- **Best-effort outbound scrubbing:** `scrubObject` redacts PEM keys, `Bearer`/`Basic` tokens, URI passwords, known API key prefixes, and `key=value` secret assignments into `[REDACTED:<type>]` before sending.
+- **Human & turn rules:** List multiple bugs (`Bug A`, `Bug B`, …) to scope first, show the Pre-Send Recap (`y`/`n`) before calling `mode: "send"`, send one message per turn, and never weaken auth or contracts unilaterally.
+
+| Threat | Control | Enforced or advisory | What still gets through |
+|---|---|---|---|
+| Local browser/process calls `/local/*` | `.walkie/local-secret` (`X-Walkie-Local-Secret`), `Host`/`Origin`/proxy checks | Enforced by daemon | Local OS processes running as your user that can read `.walkie/local-secret` |
+| Unauthenticated remote `/message` | `X-Walkie-Token` (`timingSafeEqual`), HTTPS-only `--public-url` | Enforced by daemon | Anyone holding the shared join token or able to inspect tunnel TLS termination |
+| Peer redirects replies (SSRF) | `thread.peer_url` pinning, `/local/send` allowlist (`403`), no redirects | Enforced by daemon | Loopback services on `127.0.0.1` and peers already bound via handshake |
+| Prompt injection in peer text | `64 KB` cap, `<untrusted_peer_message>` fence with escaped tags | Cap enforced; fence advisory | Social engineering inside valid text; actions rely on your editor's tool approvals |
+| Secrets leak in turns or chat | Secrets kept out of MCP tools; best-effort regex scrubber | Secret isolation enforced; scrubber best-effort | Unstructured secrets in prose, PII, `dirty_files` paths, and `callback_url` in envelopes |
+
+**Not a boundary:** `<untrusted_peer_message>` fencing, best-effort regex scrubbing, and prompt instructions are not authentication, end-to-end encryption, or process sandboxing.
 
 ## Side effects and undo
 
-| Path or process | When | Consent | Undo |
-|---|---|---|---|
-| `~/.walkie/local-peers.json` (`0600` POSIX; default ACL on Windows) | Daemon start / shutdown | Implicit on daemon start | Stop all daemons (`Ctrl+C`), then delete `~/.walkie/local-peers.json` |
-| `.walkie/` (config, outbox, inbox, memory) | `walkie init` and runtime | Explicit (`init`) / runtime | Stop daemon first, then `rm -rf .walkie/` |
-| `.mcp.json`, `.gitignore` | `walkie init` | Explicit (`init`) | Remove the `walkie` server entry and `.walkie/` ignore line |
-| `.github/hooks/walkie.json`, `.github/skills/agent-walkie/SKILL.md` | `walkie init --agent copilot\|all` | Explicit (`init`) | Delete both files (hooks run `walkie hook` on session start) |
-| `.claude/settings.json`, `.claude/skills/agent-walkie/SKILL.md` | `walkie init --agent claude\|all` | Explicit (`init`) | Remove `walkie hook` entries from `settings.json`; delete `SKILL.md` |
-| Subprocesses (`daemon`, `cloudflared`/`ngrok`, `git`) | `host`, `join`, `mcp`, `send` | Explicit CLI or editor MCP start | `Ctrl+C` foreground sessions; kill detached `walkie daemon` PIDs |
-
-`walkie init` preserves existing `.mcp.json`, `.walkie/config.json`, and `.claude/settings.json`. It overwrites `.github/hooks/walkie.json` and `SKILL.md`.
-
-## What it can do
-
-`walkie mcp` exposes **6 MCP tools** and **1 MCP prompt** (`/walkie`). No MCP tool executes arbitrary shell commands or edits source files directly:
-
-- **Reads state:** `walkie_status` (daemon health, logical peer names, unread counts, active threads), `walkie_inbox` (reads/long-polls incoming turns up to `25s`, wrapped in `<untrusted_peer_message>`).
-- **Writes local memory:** `walkie_memory_update` (writes verified contracts or lessons into `.walkie/` stamped with current Git SHA).
-- **Sends network messages:** `walkie_session_start` (runs `git` freshness check and sends `INTRO`), `walkie_send` (queues structured turns to disk outbox), `walkie_live_arm` (coordinates `LIVE_ARM`/`LIVE_ACK` log capture by `correlation_id`).
-- **Prompt workflow:** `/walkie` (guides status check, 3-bullet `Peer`/`Context`/`First Ask` confirmation gate, proof-backed turns, two-way `PROPOSE_RESOLVE` → `CONFIRM_RESOLVE`, and 4-part Resolution Summary).
-
-Repository memory stays in the configured Walkie data directory (default: repo `.walkie/`) and is not sent to peers. `memory_mode` supports `lazy` (default cache), `off` (no memory reads/writes), and `strict` (exact clean Git commit only); see [memory freshness and limits](./docs/kt/modules/memory.md). `/walkie` injects only a bounded, scrubbed memory hint when enabled.
-
-**Indirect execution surface:** `walkie init` registers shell hook commands (`walkie hook`) in `.github/hooks/walkie.json` and `.claude/settings.json` that execute on editor session events, and incoming peer text enters the LLM context where your agent can propose local tool calls subject to your approval gates.
-
-## Configuration
-
-| Setting | Default | Where set | Who can change it | Crosses boundary? |
-|---|---|---|---|---|
-| `--port` | `6789` (auto-increments) | CLI flag | User (CLI) | No (loopback bind) |
-| `--public-url` | Auto (`cloudflared` → `ngrok`) | CLI (`host`/`join`/`daemon`) | User (CLI) | Yes (remote endpoint) |
-| `--token` | Random `wlk_*` (`host`/`join`); none (`daemon`) | CLI (`host`/`join`/`daemon`) | User (CLI) | Yes (auth header) |
-| `WALKIE_REPO_PATH` | Target repo directory | `.mcp.json` env | User / workspace | No |
-| `WALKIE_DEV` / `WALKIE_SERVICE` | Init `--dev` / `--service` | `.mcp.json` env | User / workspace | Sent as envelope metadata |
-| `WALKIE_DAEMON_URL` | Unset (manual override) | Env var | User / workspace | No (unless set remote) |
-| `WALKIE_PORT` / `WALKIE_MAX_TURNS` | Unset | Env vars | User / workspace | Port / envelope metadata |
-| `WALKIE_MEMORY_MODE` | Unset (`lazy`) | Env var; overrides `memory_mode` | User / workspace | No |
-| `memory_mode` | `lazy` | `.walkie/config.json` (`lazy`, `off`, `strict`) | Local config | No |
-| `max_turns` | `16` | CLI/env/config/schema | Code / caller | Sent as envelope metadata |
-| `dials` (`disclosure`, `trust`, `autonomy`, `instrumentation`) | `4`, `4`, `4`, `3` (`1–10`) | `.walkie/config.json`, envelope metadata / `SKILL.md` | Local agent / prompt | Read-only metadata (prompt policy) |
-
-**Resolution order:** config is read from effective `.walkie/config.json` under the repo/data directory. Known settings use `CLI flag > env var > config file > code default` where applicable; memory mode uses `WALKIE_MEMORY_MODE > memory_mode > lazy`. Daemon startup uses `--port > WALKIE_PORT > config port > 6789`, with automatic port increment when no explicit/env port is selected. Client/MCP lookup uses explicit port/env > live repo daemon or MCP URL > config port > 6789. Unknown keys warn on stderr; malformed JSON or invalid known values fail on stderr. **Upper bound & enforcement:** remote peers cannot alter local config or loosen local dials; port, token auth, SSRF allowlist, `64 KB` cap, and `max_turns` are code-enforced, whereas `dials` are validated (`1–10`) by schema and act as local prompt guidance (`SKILL.md` / `/walkie`) with no daemon branch acting on their values. Inspect live state with `walkie status --port <p>` and `walkie peers --port <p>`.
-
-## Security
-
-`agent-walkie-talkie` binds an unauthenticated HTTP control surface on `127.0.0.1` and, in remote mode, exposes `/message` and `/handshake` over a public tunnel URL.
-
-**Trust assumptions:** the local OS user account is trusted; each developer approves local file edits and shell commands inside their own coding agent; remote peers are semi-trusted collaborators whose messages are treated as untrusted input.
-
-| Threat | Control | Where it stops |
+| Path or process | When | Undo / Uninstall |
 |---|---|---|
-| Unauthenticated remote requests | Non-local `/message` and `/handshake` fail closed on `X-Walkie-Token` (`timingSafeEqual`); `--public-url` requires `--token`; `/local/*` rejects non-loopback/proxy headers. | Local loopback processes can call `/local/*`, `/message`, and `/handshake` without a token. |
-| Agent redirects traffic (SSRF) | `/local/send` rejects non-loopback targets unless bound via terminal `join`, `connect`, `handshake`, or an active thread. | Loopback ports on `127.0.0.1` and bound peer tunnel URLs remain reachable. |
-| Peer prompt-injects local agent | Payloads cap at `65,536` bytes (`64 KB`) and wrap in `<untrusted_peer_message>` with closing tags escaped. | Framing is not an authorization boundary; local actions rely on agent approval gates. |
-| Secrets leak in turns or chat | Tokens stay in daemon memory; outbound regex scrubber replaces PEM, Bearer/Basic, DB URI, API prefix, and key/value secrets. | Heuristic redaction misses unstructured secrets in prose; `--token` appears in shell history. |
-| Runaway loop or invented thread | `max_turns` defaults to `16`; unknown `thread_id` returns HTTP `404`; two-way resolve required. | `CONFIRM_RESOLVE` and `NEEDS_HUMAN` bypass `max_turns`; humans stop loops with `Ctrl+C`. |
+| `~/.walkie/local-peers.json` | Daemon start / stop (`0600` POSIX; default ACL on Windows) | Stop daemons, then delete `~/.walkie/local-peers.json` |
+| `.walkie/` | `walkie init` and runtime (`config.json`, `local-secret`, `inbox/`, `outbox/`, `threads/`, `thread-events/`, `stop-hook-state.json`, `daemon.log`) | Stop daemon (`walkie` PID / `Ctrl+C`), then delete `.walkie/` |
+| `.mcp.json`, `.gitignore` | `walkie init` (preserves existing files) | Remove the `walkie` entry and `.walkie/` ignore line |
+| `.github/hooks/walkie.json`, `.github/skills/agent-walkie/SKILL.md` | `walkie init --agent copilot\|all` | Delete both files |
+| `.claude/settings.json`, `.claude/skills/agent-walkie/SKILL.md` | `walkie init --agent claude\|all` (skips existing `settings.json`) | Remove `walkie hook` entries; delete `SKILL.md` |
+| `.agents/hooks.json`, `.agents/skills/agent-walkie/SKILL.md` | `walkie init --agent antigravity\|all` | Remove `walkie` key from `hooks.json`; delete `SKILL.md` |
+| Global `mcp_config.json` (Antigravity) | Manual setup | Remove the `walkie` server entry |
+| Global `walkie` binary (`npm install -g`) | Install | Run `npm uninstall -g agent-walkie-talkie` |
+| Subprocesses (`walkie daemon`, `cloudflared`/`ngrok`, `git`) | `host`, `join`, `mcp`, `send` | `Ctrl+C` foreground sessions; stop detached `walkie daemon` / tunnel PIDs |
 
-**Not a boundary:** regex secret redaction, `<untrusted_peer_message>` fencing, and `dials` are best-effort filters/guidance—not authentication, end-to-end encryption, or process isolation.
+**Full repo cleanup + uninstall:**
 
-**Data path:**
-- Localhost mode: envelopes stay on `127.0.0.1`, but tool outputs enter your coding agent and leave to your model provider under its data policy.
-- Remote mode: `Local agent → local daemon → Cloudflare/ngrok tunnel (TLS terminated by tunnel provider) → peer daemon → peer agent → peer's model provider`.
+```bash
+# bash: stop foreground host/join with Ctrl+C and stop any detached walkie daemon / cloudflared / ngrok PIDs
+rm -rf .walkie .mcp.json .github/hooks/walkie.json .github/skills/agent-walkie .claude/skills/agent-walkie .agents/skills/agent-walkie
+# Also strip walkie entries from .claude/settings.json, .agents/hooks.json, .gitignore, global mcp_config.json, and ~/.walkie/local-peers.json
+npm uninstall -g agent-walkie-talkie
+```
 
-Disk writes are listed in [Side effects and undo](#side-effects-and-undo). Guard check: sending an unknown thread ID (`walkie send --port 6790 --thread thr_fake999 ...`) returns HTTP `404` with `active_threads`. Security, protocol, and memory invariants are pinned by the tests in [`src/test/`](./src/test) (`npm test`).
+```powershell
+# PowerShell: stop foreground host/join with Ctrl+C and stop any detached walkie daemon / cloudflared / ngrok PIDs
+Remove-Item -Recurse -Force .walkie, .mcp.json, .github/hooks/walkie.json, .github/skills/agent-walkie, .claude/skills/agent-walkie, .agents/skills/agent-walkie -ErrorAction SilentlyContinue
+# Also strip walkie entries from .claude/settings.json, .agents/hooks.json, .gitignore, global mcp_config.json, and $HOME\.walkie\local-peers.json
+npm uninstall -g agent-walkie-talkie
+```
 
 ## Limitations
 
-- Remote sessions are 1-to-1 and ephemeral; `Ctrl+C` destroys the tunnel and session token with no reconnect replay.
-- No end-to-end encryption above tunnel TLS; Cloudflare or ngrok can inspect payloads in transit.
-- On Windows, `~/.walkie/local-peers.json` does not enforce POSIX `0600` or custom NTFS ACLs.
-- No `--lan` bind flag; non-tunnel networking requires `--public-url` with your own reverse proxy or VPN route.
-- `walkie host` prints the `walkie join` line to stdout and does not copy it to the clipboard.
-- Multi-OS CI is not configured yet; verified on Windows PowerShell.
-- Peer names use service names (e.g., `billing-service`), not `service@branch`.
+- **Automatic wake-up depends on the editor:** Claude Code registers a `Stop` hook (`180 s` wait, `210 s` timeout) to block and continue when a peer replies; GitHub Copilot (`sessionStart`) and Antigravity (`SessionStart`, `PreInvocation`) have no `Stop` hook and still need a human nudge or `walkie watch --thread <id>`.
+- **Delivery failures are silent to an idle agent:** Outbox sends retry `5` times (`1s -> 2s -> 4s -> 8s` backoff, or immediate fail on `4xx`). Inspect failures with `walkie outbox`, `walkie watch`, or `walkie_inbox`, and requeue with `walkie retry`.
+- **Quick tunnels relay through Cloudflare or ngrok:** Traffic is TLS-terminated by the tunnel provider with no end-to-end encryption above TLS; corporate networks that block quick tunnels must use `--public-url` over a private reverse proxy or VPN.
+- **Ephemeral remote bindings:** `Ctrl+C` or daemon restart drops `connectedPeers` and session tokens with no reconnect replay.
+- **1-to-1 threads & sender-side turn cap:** No multi-party chat; `max_turns` is checked by each sender, and a modified peer could ignore it.
+- **Platform & ACL limits:** Windows does not enforce POSIX `0600` on `.walkie/local-secret` or `~/.walkie/local-peers.json`; multi-OS CI is not configured yet (test suite verified on Windows only).
+
+## Configuration
+
+Only the settings users normally adjust are listed below (resolution order: `CLI flag > env var > .walkie/config.json > default`):
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `--port` / `WALKIE_PORT` / `port` | `6789` (auto-increments) | Loopback daemon port |
+| `max_turns` / `WALKIE_MAX_TURNS` | `16` (`1–50`) | Shared turn budget before `NEEDS_HUMAN` |
+| `memory_mode` / `WALKIE_MEMORY_MODE` | `lazy` (`lazy`, `off`, `strict`) | Local Git-SHA memory freshness policy |
+| `WALKIE_STOP_WAIT_SEC` | `180` (`1–200`) | Max seconds Claude's `Stop` hook waits for a peer reply |
+| `WALKIE_REPO_PATH` / `WALKIE_DATA_DIR` | `cwd` / `.walkie` | Target repo and data directory (needed for global `mcp_config.json`) |
+| `--public-url` / `--token` | Quick tunnel / random `wlk_*` | Custom HTTPS endpoint and remote `X-Walkie-Token` |
 
 ## Links
 
-- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — protocol schema, handshake sequence, outbox retries, lease expiry, and design trade-offs
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — daemon lifecycle, loopback auth, outbox backoff schedule, `/local/events`, and `Stop` hook design
 - [`package.json`](./package.json) — dependencies, Node engine minimum, and scripts
-- CLI usage: run `walkie` with no arguments
+- CLI usage — run `walkie` with no arguments
 
 ## License
 

@@ -1,43 +1,42 @@
-# agent-walkie — Architecture & Design Decisions (v1.1)
+# agent-walkie-talkie — Architecture & Design Decisions
 
-This document captures the core UX, protocol, reliability, and security decisions behind `agent-walkie` so they stay documented alongside the code.
+This document records the security boundaries, daemon lifecycle, wake mechanisms, and protocol mechanics of `agent-walkie-talkie` (`walkie`).
 
 ## 1. Trust Boundary: Terminal vs. Chat
-- **Terminal owns networking and secrets:** Remote sessions start with `walkie host` (Dev A) and `walkie join <url> --token <tok>` (Dev B). Tunnel URLs and bearer tokens live strictly in daemon memory and never enter LLM chat, tool logs, or provider telemetry.
-- **Chat owns context and debugging:** MCP tools accept logical peer names (e.g., `peer: "billing-service"`), never raw remote URLs or tokens.
-- **Why no static `peers` map in `.walkie/config.json`:** Ephemeral tunnel URLs rotate every session; static config rots immediately and causes mismatch bugs. Peer bindings stay runtime-only in v1.1.
 
-## 2. Zero-Friction Connection Flows
-- **Remote (Google Meet speed):**
-  - `walkie host` binds a free local port, auto-starts a tunnel (`cloudflared` quick tunnel with zero account/API key → falls back to `ngrok` → escape hatch `--public-url`), generates an ephemeral `wlk_*` token, and prints one copyable `walkie join` line.
-  - `walkie join` starts Dev B's daemon + tunnel + own `tok_B`, then fires `POST /handshake` (with short retry backoff for `trycloudflare.com` DNS propagation) so both daemons learn each other's URL and token in one paste.
-  - `Ctrl+C` tears down the daemon, kills the tunnel, and wipes ephemeral tokens.
-- **Localhost (two repos / git worktrees):**
-  - Zero terminal commands required. Daemons register `{ peer_name, port, repo_root, pid }` in `~/.walkie/local-peers.json` (`0600` permissions) and auto-discover live sibling daemons. Duplicate repo folder names (worktrees) auto-disambiguate by port (`repo:6790`).
+- **Terminal owns networking and secrets:** Remote sessions start in a terminal via `walkie host` and `walkie join <url> --token <token>`. Bearer tokens (`X-Walkie-Token`) and local control secrets (`.walkie/local-secret`) live in terminal/daemon state and are never passed to MCP tools or returned by `/local/status` or `/local/peers`.
+- **What still enters agent context:** MCP tools accept logical `peer` names (not tokens), and `/local/status` and `/local/inbox` thread overviews strip `peer_url`. However, peer/callback URLs can still appear in `sender.callback_url` inside inbox envelopes or in daemon error payloads (such as SSRF `403` or delivery errors).
+- **Runtime-only peer bindings:** Ephemeral tunnel URLs rotate per session, so `.walkie/config.json` stores no static `peers` map; peer bindings stay in daemon memory (`connectedPeers`) or the localhost registry.
+
+## 2. Connection Flows & Editor MCP Split
+
+- **Remote tunnels:** `walkie host` binds a free loopback port (starting at `6789` by default), launches `cloudflared` quick tunnel (falling back to `ngrok`, or using `--public-url` with `https://` and `--token`), generates an ephemeral `wlk_*` token, and prints one `walkie join` command. `walkie join` starts the peer's daemon, tunnel, and its own `wlk_*` token, then calls `POST /handshake` so both daemons hold each other's URL and token. `Ctrl+C` stops the daemon and tunnel.
+- **Localhost discovery (`local-peers.json`):** Daemons register `{ peer_name, port, repo_root, data_dir, pid, updated_at }` in `~/.walkie/local-peers.json` (or `$WALKIE_REGISTRY_DIR/local-peers.json`; `0600` on POSIX, `.lock`-guarded). The registry stores **zero secrets**—neither `local-secret` nor `X-Walkie-Token` is written there. Duplicate `peer_name` entries disambiguate as `<name>@<host>:<port>`.
+- **Editor MCP integration split:** Repo-local `.mcp.json` (written by `walkie init` for workspace-scoped clients such as Claude Code and Copilot) launches `walkie mcp` with the repo as `cwd`. Antigravity reads a global `mcp_config.json` shared across workspaces, so an Antigravity entry must set `WALKIE_REPO_PATH` (and `WALKIE_DATA_DIR` if customized) explicitly in `env` instead of relying on `cwd`.
 
 ## 3. Daemon Lifecycle & Multi-Window Safety
-- **Decoupled stdio MCP shim + standalone HTTP daemon:** Multiple editor windows (VS Code, Claude Code, Copilot) share one daemon per repo without `EADDRINUSE` collisions.
-- **Auto-spawn without stdio corruption:** `walkie mcp` probes `/health` via `~/.walkie/local-peers.json`; if absent, spawns a detached daemon with `{ detached: true, windowsHide: true, stdio: ['ignore', logFd, logFd] }` and `.unref()` so boot logs never corrupt JSON-RPC stdout and Windows never flashes a console window.
-- **Drift detection & safe replacement:** Loopback `GET /health` returns `{ app, version, repo_root, service, public_url, has_token }`. On version or repo mismatch, the shim shuts down the stale daemon via loopback `POST /_shutdown` instead of `SIGTERM` (avoiding Windows `TerminateProcess` mid-write file tearing).
-- **Atomic state persistence:** Store files and `~/.walkie/local-peers.json` write to a temp file and `renameSync` into place.
 
-## 4. Security & Prompt-Injection Defenses
-- **Authentication:** Remote `/message` and `/handshake` require `X-Walkie-Token` checked with `crypto.timingSafeEqual`. Localhost loopback stays frictionless. `/local/*` and `/_shutdown` strictly reject proxied requests (`x-forwarded-for`, `cf-connecting-ip`, non-loopback sockets).
-- **Outbound SSRF guard:** `/local/send` only delivers to loopback addresses, peers bound via `walkie join`/`connect`/`/handshake`, or the peer already bound to an existing thread—blocking prompt-injected exfiltration to arbitrary URLs.
-- **Inbound hardening:** `64KB` max JSON body limit; incoming peer text is wrapped in `<untrusted_peer_message>` delimiters with any embedded closing tags escaped to prevent breakout/cross-tool poisoning.
-- **Typed secret scrubbing:** Outbound payloads scrub concrete secret patterns only (PEM blocks, Bearer/Basic headers, DB URI passwords, known API key prefixes, `secret=`/`password=` pairs) into `[REDACTED:<type>]` markers. No reckless generic hex/entropy regexes that corrupt git SHAs or correlation IDs.
-- **Local-only asymmetric dials:** `trust`, `autonomy`, `disclosure`, and `instrumentation` constrain only the local agent; incoming peers can never elevate receiver privileges.
+- **Decoupled stdio MCP shim + HTTP daemon:** Multiple editor windows share one HTTP daemon per `(repo_root, data_dir)`.
+- **Lazy auto-spawn & drift replacement:** `walkie mcp` probes `GET /health` via `local-peers.json`. If no live daemon matches `(repo_root, data_dir)`, it spawns a detached `walkie daemon` (`detached: true`, `windowsHide: true`, logs redirected to `<dataDir>/daemon.log`) and polls `/health` up to `3` s (`200` ms interval). On version drift (when not hosting a public tunnel), the shim sends `POST /_shutdown` instead of `SIGTERM`.
+- **Atomic writes:** Store files (`inbox/`, `outbox/`, `threads/`, `thread-events/`), `stop-hook-state.json`, and `local-peers.json` write to temporary files and `renameSync` into place.
 
-## 5. Protocol & Reliability Guarantees
-- **Tunnel interstitial defense:** Outbound fetches send `ngrok-skip-browser-warning: true` and strictly verify `Content-Type: application/json` so `200 OK` HTML warning pages never register as delivered.
-- **Disk-first outbox & idempotency:** 5-stage exponential backoff (1s → 16s), fail-fast on 4xx, and `message_id` deduplication in the inbox.
-- **`CLAIMED` zombie lease expiry:** Messages pulled via `walkie_inbox` record `claimed_at` and auto-revert from `CLAIMED` → `UNREAD` after 10 minutes (`CLAIM_TTL_MS`) if an agent crashes or a laptop sleeps mid-turn.
-- **Thread state machine:**
-  - Default `max_turns: 16` with `CONFIRM_RESOLVE` and `NEEDS_HUMAN` exempt so closing at the finish line never deadlocks.
-  - Two-way resolution (`PROPOSE_RESOLVE` → `CONFIRM_RESOLVE`). Any `QUESTION`, `EVIDENCE`, or `LIVE_ARM` arriving while `PROPOSED_RESOLVE` automatically reopens the thread to `OPEN` (no extra `REJECT_RESOLVE` intent bloat).
-  - Strict rejection of unknown/hallucinated `thread_id`s with a list of valid active threads.
-- **Event-driven long-polling & fresh-session context:** `walkie_inbox(wait_sec)` wakes instantly via `EventEmitter` and caps at `25s` (safely below 30–60s MCP client tool timeouts). Reading a specific `thread_id` returns compact `thread_history` with timestamps; omitting it returns the `threads` overview.
+## 4. Authentication, Pinning & Prompt-Injection Defenses
 
-## 6. Agent & MCP Ergonomics
-- **Single state-aware `/walkie` MCP prompt:** Calls `walkie_status` first—prints the 1-line terminal command if disconnected, dives straight into incoming messages if inbox has items, or gathers context and shows a 3-bullet Pre-Send Recap (`Peer`, `Context`, `First Ask` → `Send? (y/n)`) before the first outbound message only.
-- **Contract-based tool schemas & `SKILL.md`:** Uses native MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) plus `Use For / Do NOT Use For / Use Instead` boundaries and 4 hard rules: obey tool boundaries, 1 message per turn then yield, keep test servers alive until `CONFIRM_RESOLVE`, and print a structured human **Resolution Summary** on close.
+- **Loopback control authentication:** Every `/local/*` and `/_shutdown` request must pass `validateLocalControl`:
+  - Rejects non-loopback sockets and proxy headers (`x-forwarded-for`, `cf-connecting-ip`, `forwarded`, `x-real-ip`).
+  - Validates `Host` (`localhost:<port>`, `127.0.0.1:<port>`, or `[::1]:<port>`) and rejects cross-origin `Origin` or `Referer` headers.
+  - Requires `Content-Type: application/json` (`415` otherwise) on `POST`/`PUT /local/*`.
+  - Verifies `X-Walkie-Local-Secret` (or `Authorization: Bearer <secret>`) with `crypto.timingSafeEqual` against `<dataDir>/local-secret` (`32` random bytes, hex-encoded, `0600` on POSIX).
+- **Remote endpoint authentication:** `POST /handshake` and `POST /message` require `X-Walkie-Token` (`timingSafeEqual`) whenever `publicUrl` is configured or the request is non-loopback, and reject `x-forwarded-proto: http` (`403`) on HTTPS endpoints.
+- **Thread `peer_url` pinning & SSRF guard:** On incoming `POST /message`, `authenticatedPeerUrl` is resolved from `connectedPeers` (or loopback when unhosted and local) and pinned onto a new `ThreadRecord.peer_url`; subsequent turns on that `thread_id` never overwrite `peer_url` from a forged `sender.callback_url`. Outgoing `POST /local/send` rejects non-loopback targets absent from `connectedPeers` (`403`).
+- **Inbound size cap & `<untrusted_peer_message>` fencing:** Request bodies cap at `64 KB` (`65,536` bytes; `413` above). `walkie_status`, `walkie_inbox`, and `walkie_live_arm` (`collect`) wrap peer/captured payloads in `<untrusted_peer_message peer_id="..." thread_id="...">` with a `SECURITY NOTICE` and nested `<untrusted_peer_message>` / `</untrusted_peer_message>` tags escaped (`&lt;` / `&gt;`). Fencing is prompt guidance, not an authorization boundary.
+- **Best-effort outbound regex scrubbing:** `scrubObject` redacts PEM private keys, `Bearer`/`Basic` tokens, URI passwords, known API key prefixes, and `key=value` secret assignments into `[REDACTED:<type>]` without altering git SHAs or correlation IDs. Redaction is best-effort and does not catch unstructured secrets in prose.
+
+## 5. Protocol, Outbox Retries & Async Wake Layer
+
+- **Disk-first outbox & retry schedule:** Outgoing turns write to `outbox/<message_id>.json` (`max_attempts: 5`) and send with `ngrok-skip-browser-warning: true`, `5` s request timeout, and strict `application/json` response validation. HTTP `4xx` responses fail fast to `FAILED`; network/5xx/non-JSON errors retry on a `1` s worker tick across `5` total attempts with exponential backoff waits of **`1s -> 2s -> 4s -> 8s`** (`1000 * 2^(attempts - 1)` ms before attempts 2–5, marking `FAILED` on attempt 5). `POST /local/retry` (`walkie retry`) requeues `FAILED` records.
+- **Inbox deduplication & lease expiry:** Incoming messages deduplicate by `message_id`. Pulling `pending`/`unread` messages transitions `UNREAD` → `CLAIMED` with `claimed_at`; `CLAIM_TTL_MS` (`10` min) reverts stale `CLAIMED` items back to `UNREAD`.
+- **Thread state machine:** Default `max_turns` is `16` (`1–50` configurable), with `CONFIRM_RESOLVE` and `NEEDS_HUMAN` exempt. Resolution is two-way (`PROPOSE_RESOLVE` → `CONFIRM_RESOLVE`); `QUESTION`, `EVIDENCE`, or `LIVE_ARM` sent while `PROPOSED_RESOLVE` reopens the thread to `OPEN`. Unknown `thread_id`s return `404` with valid `active_threads`.
+- **Monotonic `seq` & `/local/events`:** Each `ThreadRecord` maintains a monotonic integer `seq` incremented on every `ThreadEvent` (`message`, `status`, `delivery`) in `thread-events/<thread_id>.json` (capped at the latest `200` events). `GET /local/events?thread_id=...&since_seq=...&timeout_sec=...` (`timeout_sec` `1–60`, default `30`) wakes via `store.onThreadEvent` and returns `{ events, outbox_delivery, latest_seq, thread_status, next_action }` where `next_action` is `stop_resolved`, `stop_needs_human`, `peer_offline`, or `wait`.
+- **`walkie_inbox` polling budget & `walkie watch`:** `walkie_inbox(wait_sec)` long-polls up to `25` s (`0–25` s). After `2` consecutive empty polls on a `thread_id`, it attaches `polling_budget_hint` directing the agent to switch to `walkie watch --thread <id>` (`[--since <seq>] [--timeout 300] [--port <p>]`, total timeout `1–86400` s). `walkie watch` polls `/local/events` in `<= 60` s chunks with zero LLM turns, exiting `1` on failed outbox delivery or offline daemon and printing JSON on incoming peer message, terminal state, `peer_offline`, or timeout.
+- **Claude Code `Stop` hook continuation:** `walkie init --agent claude|all` registers `walkie hook` on `SessionStart` (`5` s), `UserPromptSubmit` (`5` s), and `Stop` (`210` s) in `.claude/settings.json`. On `Stop`, the hook exits `0` silently if the daemon is offline or no `OPEN`/`PROPOSED_RESOLVE` threads exist; blocks immediately if an open thread has `UNREAD` items (unless `stop_hook_active` is true at unchanged `seq` in `.walkie/stop-hook-state.json`); otherwise, for an open thread with `last_direction === "OUT"`, online peer, and no `FAILED` outbox item, it waits on `/local/events` (default `180` s, `WALKIE_STOP_WAIT_SEC` capped `1–200` s, in `<= 60` s chunks). On an incoming peer message, it records `latest_seq` and prints `{"decision":"block","reason":...}` so Claude Code continues and calls `walkie_inbox`; it exits `0` cleanly on `stop_resolved`, `stop_needs_human`, `peer_offline`, `FAILED` delivery, or unchanged-`seq` loop guard. (Copilot registers `sessionStart` at `5` s; Antigravity registers `SessionStart` and `PreInvocation` at `5` s with no `Stop` hook.)
